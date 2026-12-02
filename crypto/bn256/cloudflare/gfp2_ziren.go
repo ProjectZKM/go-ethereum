@@ -65,96 +65,82 @@ func (e *gfP2) Neg(a *gfP2) *gfP2 {
 	return e
 }
 
-// fp2Layout converts gfP2 (Go: [imag][real]) to executor format ([real][imag])
-// as [16]uint32 LE. Each gfP = [4]uint64 = [8]uint32 in memory on MIPS-LE.
-type fp2Syscall [16]uint32
+// The Fp2 precompiles take [real][imag] and write over their first operand,
+// which must not be the second one. A gfP2 is stored [x][y] for the value
+// xi+y, so the precompiles see u = x + yi in its place, where the value is
+// a = i*conj(u). Addition and subtraction work per component and do not
+// depend on the order. A product of a = i*conj(u) and b = i*conj(v) is
+// -conj(uv), stored as -i*uv; in Montgomery form it also needs R^{-1}, so
+// the stored product is uv*(-i*R^{-1}).
 
-func fp2FromGfP2(a *gfP2) fp2Syscall {
-	var s fp2Syscall
-	// Executor layout: [real(y)][imag(x)]
-	// Go layout: [imag(x)][real(y)]
-	// Copy y (real) to s[0:8], x (imag) to s[8:16]
-	*(*[4]uint64)(unsafe.Pointer(&s[0])) = a.y
-	*(*[4]uint64)(unsafe.Pointer(&s[8])) = a.x
-	return s
-}
+// fp2NegIRInv is -i*R^{-1} as a precompile operand: [0][p - R^{-1}].
+var fp2NegIRInv = func() (c gfP2) {
+	gfpNeg(&c.y, &rN1Plain)
+	return c
+}()
 
-func fp2ToGfP2(s *fp2Syscall, e *gfP2) {
-	// s[0:8] = real(y), s[8:16] = imag(x)
-	e.y = *(*gfP)(unsafe.Pointer(&s[0]))
-	e.x = *(*gfP)(unsafe.Pointer(&s[8]))
-}
+// fp2XiConj is the conjugate of xi = i+9 as a plain precompile operand:
+// [9][p - 1]. A product a*xi is stored as u*conj(xi).
+var fp2XiConj = func() (c gfP2) {
+	c.x = gfP{9}
+	gfpNeg(&c.y, &gfP{1})
+	return c
+}()
 
 func (e *gfP2) Add(a, b *gfP2) *gfP2 {
-	// Fp2Add preserves Montgomery form: (a*R + b*R) = (a+b)*R
-	sa := fp2FromGfP2(a)
-	sb := fp2FromGfP2(b)
-	ziren.Bn254Fp2Add(unsafe.Pointer(&sa), unsafe.Pointer(&sb))
-	fp2ToGfP2(&sa, e)
+	if e == b {
+		t := *a
+		ziren.Bn254Fp2Add(unsafe.Pointer(&t), unsafe.Pointer(b))
+		*e = t
+		return e
+	}
+	*e = *a
+	ziren.Bn254Fp2Add(unsafe.Pointer(e), unsafe.Pointer(b))
 	return e
 }
 
 func (e *gfP2) Sub(a, b *gfP2) *gfP2 {
-	// Fp2Sub preserves Montgomery form: (a*R - b*R) = (a-b)*R
-	sa := fp2FromGfP2(a)
-	sb := fp2FromGfP2(b)
-	ziren.Bn254Fp2Sub(unsafe.Pointer(&sa), unsafe.Pointer(&sb))
-	fp2ToGfP2(&sa, e)
+	if e == b {
+		t := *a
+		ziren.Bn254Fp2Sub(unsafe.Pointer(&t), unsafe.Pointer(b))
+		*e = t
+		return e
+	}
+	*e = *a
+	ziren.Bn254Fp2Sub(unsafe.Pointer(e), unsafe.Pointer(b))
 	return e
 }
 
-// Mul computes e = a * b in Fp2 using the Fp2Mul syscall.
-//
-// Inputs are in Montgomery form: a = (ax*R, ay*R), b = (bx*R, by*R).
-// The Fp2Mul syscall does plain modular arithmetic:
-//
-//	c0 = a0*b0 - a1*b1 mod p
-//	c1 = a0*b1 + a1*b0 mod p
-//
-// With Montgomery inputs: c0 = ay*R*by*R - ax*R*bx*R = (ay*by - ax*bx)*R² mod p
-// We need (ay*by - ax*bx)*R mod p, so we multiply each component by R^{-1}.
+// Mul sets e = a*b with two Fp2 multiplications: by b, then by -i*R^{-1}.
 func (e *gfP2) Mul(a, b *gfP2) *gfP2 {
-	sa := fp2FromGfP2(a)
-	sb := fp2FromGfP2(b)
-	ziren.Bn254Fp2Mul(unsafe.Pointer(&sa), unsafe.Pointer(&sb))
-
-	// Result is in R² form, correct to R form by multiplying each component by R^{-1}
-	var rInv [8]uint32
-	*(*[4]uint64)(unsafe.Pointer(&rInv)) = rN1Plain
-	ziren.Bn254FpMul(unsafe.Pointer(&sa[0]), unsafe.Pointer(&rInv))
-	ziren.Bn254FpMul(unsafe.Pointer(&sa[8]), unsafe.Pointer(&rInv))
-
-	fp2ToGfP2(&sa, e)
+	if e == b {
+		t := *a
+		ziren.Bn254Fp2Mul(unsafe.Pointer(&t), unsafe.Pointer(b))
+		ziren.Bn254Fp2Mul(unsafe.Pointer(&t), unsafe.Pointer(&fp2NegIRInv))
+		*e = t
+		return e
+	}
+	*e = *a
+	ziren.Bn254Fp2Mul(unsafe.Pointer(e), unsafe.Pointer(b))
+	ziren.Bn254Fp2Mul(unsafe.Pointer(e), unsafe.Pointer(&fp2NegIRInv))
 	return e
 }
 
+// MulScalar sets e = a*b for b in the base field: one Fp2 multiplication
+// by [b*R^{-1}][0], which scales both components.
 func (e *gfP2) MulScalar(a *gfP2, b *gfP) *gfP2 {
-	gfpMul(&e.x, &a.x, b)
-	gfpMul(&e.y, &a.y, b)
+	var s gfP2
+	s.x = *b
+	ziren.Bn254FpMul(unsafe.Pointer(&s.x), unsafe.Pointer(&rN1Plain))
+	*e = *a
+	ziren.Bn254Fp2Mul(unsafe.Pointer(e), unsafe.Pointer(&s))
 	return e
 }
 
-// MulXi sets e=ξa where ξ=i+9 and then returns e.
+// MulXi sets e = xi*a, xi = i+9, with one Fp2 multiplication by conj(xi).
 func (e *gfP2) MulXi(a *gfP2) *gfP2 {
-	// (xi+y)(i+9) = (9x+y)i+(9y-x)
-	tx := &gfP{}
-	gfpAdd(tx, &a.x, &a.x)
-	gfpAdd(tx, tx, tx)
-	gfpAdd(tx, tx, tx)
-	gfpAdd(tx, tx, &a.x)
-
-	gfpAdd(tx, tx, &a.y)
-
-	ty := &gfP{}
-	gfpAdd(ty, &a.y, &a.y)
-	gfpAdd(ty, ty, ty)
-	gfpAdd(ty, ty, ty)
-	gfpAdd(ty, ty, &a.y)
-
-	gfpSub(ty, ty, &a.x)
-
-	e.x.Set(tx)
-	e.y.Set(ty)
+	*e = *a
+	ziren.Bn254Fp2Mul(unsafe.Pointer(e), unsafe.Pointer(&fp2XiConj))
 	return e
 }
 
