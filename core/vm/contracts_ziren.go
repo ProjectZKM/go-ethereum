@@ -10,7 +10,6 @@ import (
 
 	"github.com/ProjectZKM/Ziren/crates/go-runtime/zkvm_runtime"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/params"
 )
 
 // ---------------------------------------------------------------------------
@@ -85,58 +84,40 @@ func runBn256ScalarMulZiren(input []byte) ([]byte, error) {
 // and we override their Run methods via build tags.
 
 func init() {
-	zirenSha256 := &zirenSha256Precompile{}
-	zirenBn256Add := &zirenBn256AddPrecompile{}
-	zirenBn256ScalarMul := &zirenBn256ScalarMulPrecompile{}
-	zirenBls12381G1Add := &zirenBls12381G1AddPrecompile{}
-	zirenBls12381G1MultiExp := &zirenBls12381G1MultiExpPrecompile{}
-	zirenP256Verify := &zirenP256VerifyPrecompile{}
-
-	overrides := map[common.Address]PrecompiledContract{
-		common.BytesToAddress([]byte{0x2}):       zirenSha256,
-		common.BytesToAddress([]byte{0x6}):       zirenBn256Add,
-		common.BytesToAddress([]byte{0x7}):       zirenBn256ScalarMul,
-		common.BytesToAddress([]byte{0x0a}): &zirenKZGPointEvalPrecompile{}, // BLS12-381 pairing too slow even with Fp/Fp2 syscalls; needs dedicated pairing syscall
-		common.BytesToAddress([]byte{0x0b}):      zirenBls12381G1Add,
-		common.BytesToAddress([]byte{0x0c}):      zirenBls12381G1MultiExp,
-		common.BytesToAddress([]byte{0x1, 0x00}): zirenP256Verify,
+	runs := map[common.Address]runOverride{
+		common.BytesToAddress([]byte{0x2}): func(PrecompiledContract) func([]byte) ([]byte, error) {
+			return (&zirenSha256Precompile{}).Run
+		},
+		common.BytesToAddress([]byte{0x5}): func(orig PrecompiledContract) func([]byte) ([]byte, error) {
+			return (&zirenModExpPrecompile{fallback: orig}).Run
+		},
+		common.BytesToAddress([]byte{0x6}): func(PrecompiledContract) func([]byte) ([]byte, error) {
+			return (&zirenBn256AddPrecompile{}).Run
+		},
+		common.BytesToAddress([]byte{0x7}): func(PrecompiledContract) func([]byte) ([]byte, error) {
+			return (&zirenBn256ScalarMulPrecompile{}).Run
+		},
+		common.BytesToAddress([]byte{0x0a}): func(PrecompiledContract) func([]byte) ([]byte, error) {
+			return (&zirenKZGPointEvalPrecompile{}).Run
+		},
+		common.BytesToAddress([]byte{0x0b}): func(PrecompiledContract) func([]byte) ([]byte, error) {
+			return (&zirenBls12381G1AddPrecompile{}).Run
+		},
+		common.BytesToAddress([]byte{0x0c}): func(PrecompiledContract) func([]byte) ([]byte, error) {
+			return (&zirenBls12381G1MultiExpPrecompile{}).Run
+		},
+		common.BytesToAddress([]byte{0x1, 0x00}): func(PrecompiledContract) func([]byte) ([]byte, error) {
+			return (&zirenP256VerifyPrecompile{}).Run
+		},
 	}
-
-	// Override MODEXP (0x05) — wrap each existing bigModExp with the ziren accelerator
-	modexpAddr := common.BytesToAddress([]byte{0x5})
-	for _, set := range []PrecompiledContracts{
+	overridePrecompiles([]PrecompiledContracts{
 		PrecompiledContractsByzantium,
 		PrecompiledContractsIstanbul,
 		PrecompiledContractsBerlin,
 		PrecompiledContractsCancun,
 		PrecompiledContractsPrague,
 		PrecompiledContractsOsaka,
-	} {
-		if set == nil {
-			continue
-		}
-		if orig, ok := set[modexpAddr]; ok {
-			set[modexpAddr] = &zirenModExpPrecompile{fallback: orig}
-		}
-	}
-
-	for _, set := range []PrecompiledContracts{
-		PrecompiledContractsByzantium,
-		PrecompiledContractsIstanbul,
-		PrecompiledContractsBerlin,
-		PrecompiledContractsCancun,
-		PrecompiledContractsPrague,
-		PrecompiledContractsOsaka,
-	} {
-		if set == nil {
-			continue
-		}
-		for addr, impl := range overrides {
-			if _, ok := set[addr]; ok {
-				set[addr] = impl
-			}
-		}
-	}
+	}, runs)
 }
 
 // ---------------------------------------------------------------------------
@@ -144,11 +125,6 @@ func init() {
 // ---------------------------------------------------------------------------
 
 type zirenSha256Precompile struct{}
-
-func (c *zirenSha256Precompile) Name() string { return "sha256-ziren" }
-func (c *zirenSha256Precompile) RequiredGas(input []byte) uint64 {
-	return uint64(60) + uint64(len(input)+31)/32*uint64(12)
-}
 
 func (c *zirenSha256Precompile) Run(input []byte) ([]byte, error) {
 	h := zkvm_runtime.Sha256(input)
@@ -161,11 +137,6 @@ func (c *zirenSha256Precompile) Run(input []byte) ([]byte, error) {
 
 type zirenBn256AddPrecompile struct{}
 
-func (c *zirenBn256AddPrecompile) Name() string { return "bn256Add-ziren" }
-func (c *zirenBn256AddPrecompile) RequiredGas(input []byte) uint64 {
-	return 150 // Istanbul gas cost
-}
-
 func (c *zirenBn256AddPrecompile) Run(input []byte) ([]byte, error) {
 	return runBn256AddZiren(input)
 }
@@ -175,11 +146,6 @@ func (c *zirenBn256AddPrecompile) Run(input []byte) ([]byte, error) {
 // ---------------------------------------------------------------------------
 
 type zirenBn256ScalarMulPrecompile struct{}
-
-func (c *zirenBn256ScalarMulPrecompile) Name() string { return "bn256ScalarMul-ziren" }
-func (c *zirenBn256ScalarMulPrecompile) RequiredGas(input []byte) uint64 {
-	return 6000 // Istanbul gas cost
-}
 
 func (c *zirenBn256ScalarMulPrecompile) Run(input []byte) ([]byte, error) {
 	return runBn256ScalarMulZiren(input)
@@ -227,11 +193,6 @@ func bls12381IsInfinity(p *zkvm_runtime.Bls12381G1Point) bool {
 
 type zirenBls12381G1AddPrecompile struct{}
 
-func (c *zirenBls12381G1AddPrecompile) Name() string { return "bls12381G1Add-ziren" }
-func (c *zirenBls12381G1AddPrecompile) RequiredGas(input []byte) uint64 {
-	return 500
-}
-
 func (c *zirenBls12381G1AddPrecompile) Run(input []byte) ([]byte, error) {
 	if len(input) != 256 {
 		return nil, errBLS12381InvalidInputLength
@@ -264,15 +225,6 @@ func (c *zirenBls12381G1AddPrecompile) Run(input []byte) ([]byte, error) {
 // ---------------------------------------------------------------------------
 
 type zirenBls12381G1MultiExpPrecompile struct{}
-
-func (c *zirenBls12381G1MultiExpPrecompile) Name() string { return "bls12381G1MultiExp-ziren" }
-func (c *zirenBls12381G1MultiExpPrecompile) RequiredGas(input []byte) uint64 {
-	k := len(input) / 160
-	if k == 0 {
-		return 0
-	}
-	return uint64(k) * 12000
-}
 
 func (c *zirenBls12381G1MultiExpPrecompile) Run(input []byte) ([]byte, error) {
 	k := len(input) / 160
@@ -399,11 +351,6 @@ func p256ScalarMul(base *p256Point, scalar *big.Int) p256Point {
 
 type zirenP256VerifyPrecompile struct{}
 
-func (c *zirenP256VerifyPrecompile) Name() string { return "p256Verify-ziren" }
-func (c *zirenP256VerifyPrecompile) RequiredGas(input []byte) uint64 {
-	return params.P256VerifyGas
-}
-
 func (c *zirenP256VerifyPrecompile) Run(input []byte) ([]byte, error) {
 	const p256VerifyInputLength = 160
 	if len(input) != p256VerifyInputLength {
@@ -472,12 +419,6 @@ func (c *zirenP256VerifyPrecompile) Run(input []byte) ([]byte, error) {
 
 type zirenKZGPointEvalPrecompile struct{}
 
-func (b *zirenKZGPointEvalPrecompile) Name() string { return "KZG_POINT_EVALUATION-ziren" }
-
-func (b *zirenKZGPointEvalPrecompile) RequiredGas(input []byte) uint64 {
-	return params.BlobTxPointEvaluationPrecompileGas
-}
-
 func (b *zirenKZGPointEvalPrecompile) Run(input []byte) ([]byte, error) {
 	if len(input) != 192 {
 		return nil, errors.New("invalid input length")
@@ -506,12 +447,6 @@ func (b *zirenKZGPointEvalPrecompile) Run(input []byte) ([]byte, error) {
 
 type zirenModExpPrecompile struct {
 	fallback PrecompiledContract // original bigModExp with correct gas params
-}
-
-func (c *zirenModExpPrecompile) Name() string { return "MODEXP-ziren" }
-
-func (c *zirenModExpPrecompile) RequiredGas(input []byte) uint64 {
-	return c.fallback.RequiredGas(input)
 }
 
 func (c *zirenModExpPrecompile) Run(input []byte) ([]byte, error) {
