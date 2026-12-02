@@ -132,3 +132,22 @@ func TestSecp256k1RecoveryX(t *testing.T) {
 		}
 	}
 }
+
+// TestJacobi256 compares jacobi256 with big.Jacobi, for the field prime and
+// for random odd moduli of every size.
+func TestJacobi256(t *testing.T) {
+	rng := rand.New(rand.NewSource(3))
+	moduli := []*big.Int{big.NewInt(1), big.NewInt(3), secp256k1FieldP, secp256k1OrderN,
+		new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))}
+	for bitlen := 2; bitlen <= 256; bitlen += 7 {
+		n := new(big.Int).Rand(rng, new(big.Int).Lsh(big.NewInt(1), uint(bitlen)))
+		moduli = append(moduli, n.SetBit(n, 0, 1))
+	}
+	for _, n := range moduli {
+		for _, a := range checkTestValues(rng, 40) {
+			if got, want := jacobi256(words256(a), words256(n)), big.Jacobi(a, n); got != want {
+				t.Fatalf("(%x / %x): jacobi256 %d, big.Jacobi %d", a, n, got, want)
+			}
+		}
+	}
+}

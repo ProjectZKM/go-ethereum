@@ -19,6 +19,7 @@ package crypto
 import (
 	"errors"
 	"math/big"
+	"math/bits"
 )
 
 // Input checks for the secp256k1 code under ziren. The zkVM's curve
@@ -29,6 +30,8 @@ var (
 	secp256k1FieldP, _ = new(big.Int).SetString("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F", 16)
 	secp256k1OrderN, _ = new(big.Int).SetString("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141", 16)
 	secp256k1B         = big.NewInt(7)
+
+	secp256k1FieldPWords = words256(secp256k1FieldP)
 )
 
 // secp256k1CurveRHS returns x^3 + 7 mod P.
@@ -46,7 +49,7 @@ func secp256k1HasX(x *big.Int) bool {
 	if x.Sign() < 0 || x.Cmp(secp256k1FieldP) >= 0 {
 		return false
 	}
-	return big.Jacobi(secp256k1CurveRHS(x), secp256k1FieldP) == 1
+	return jacobi256(words256(secp256k1CurveRHS(x)), secp256k1FieldPWords) == 1
 }
 
 // secp256k1IsOnCurve reports whether (x, y) is a curve point with both
@@ -75,4 +78,77 @@ func secp256k1RecoveryX(r *big.Int, recid byte) (*big.Int, bool, error) {
 		return nil, false, errors.New("invalid signature: R.x >= P")
 	}
 	return x, recid&1 == 1, nil
+}
+
+// words256 returns x, which must be below 2^256, as eight little-endian
+// 32-bit words.
+func words256(x *big.Int) (w [8]uint32) {
+	var b [32]byte
+	x.FillBytes(b[:])
+	for i := range w {
+		j := 28 - 4*i
+		w[i] = uint32(b[j])<<24 | uint32(b[j+1])<<16 | uint32(b[j+2])<<8 | uint32(b[j+3])
+	}
+	return w
+}
+
+// jacobi256 returns the Jacobi symbol (a/n) for an odd n and any a, by the
+// binary algorithm on fixed words. It does the work of big.Jacobi without
+// divisions, which are slow 64-bit library calls on a 32-bit zkVM.
+func jacobi256(a, n [8]uint32) int {
+	t := 1
+	for a != ([8]uint32{}) {
+		i := 0
+		for a[i] == 0 {
+			i++
+		}
+		z := bits.TrailingZeros32(a[i])
+		shiftRight256(&a, 32*i+z)
+		if z&1 == 1 {
+			if r := n[0] & 7; r == 3 || r == 5 {
+				t = -t
+			}
+		}
+		if less256(&a, &n) {
+			a, n = n, a
+			if a[0]&3 == 3 && n[0]&3 == 3 {
+				t = -t
+			}
+		}
+		var borrow uint32
+		for k := range a {
+			a[k], borrow = bits.Sub32(a[k], n[k], borrow)
+		}
+	}
+	if n == ([8]uint32{1}) {
+		return t
+	}
+	return 0
+}
+
+func shiftRight256(a *[8]uint32, s int) {
+	w, b := s/32, uint(s%32)
+	for k := 0; k < 8; k++ {
+		var lo, hi uint32
+		if k+w < 8 {
+			lo = a[k+w]
+		}
+		if k+w+1 < 8 {
+			hi = a[k+w+1]
+		}
+		if b == 0 {
+			a[k] = lo
+		} else {
+			a[k] = lo>>b | hi<<(32-b)
+		}
+	}
+}
+
+func less256(a, b *[8]uint32) bool {
+	for k := 7; k >= 0; k-- {
+		if a[k] != b[k] {
+			return a[k] < b[k]
+		}
+	}
+	return false
 }
