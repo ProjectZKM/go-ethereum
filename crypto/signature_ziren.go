@@ -54,6 +54,29 @@ func u256ModMul(x *u256, ymod *[16]uint32) {
 	zkvm_runtime.SyscallUint256Mul(unsafe.Pointer(x), unsafe.Pointer(ymod))
 }
 
+// u256Less reports whether a < b.
+func u256Less(a, b *u256) bool {
+	for i := 7; i >= 0; i-- {
+		if a[i] != b[i] {
+			return a[i] < b[i]
+		}
+	}
+	return false
+}
+
+// u256Reduce sets x to x mod n when x >= n (n != 0), with one multiplication
+// by 1. The precompile proves x * y mod n only when floor(x * y / n) < 2^256,
+// which holds whenever one operand is below n; x * 1 always does.
+func u256Reduce(x *u256, n *u256) {
+	if *n == (u256{}) || u256Less(x, n) {
+		return
+	}
+	var oneMod [16]uint32
+	oneMod[0] = 1
+	copy(oneMod[8:16], n[:])
+	u256ModMul(x, &oneMod)
+}
+
 // u256ModInverse computes a^{-1} mod n using Fermat's little theorem: a^{n-2} mod n.
 // All computation stays in [8]uint32 format — no big.Int conversion in the hot loop.
 func u256ModInverse(a *u256, n *u256) u256 {
@@ -76,6 +99,7 @@ func u256ModInverse(a *u256, n *u256) u256 {
 	// Square-and-multiply: result = a^(n-2) mod n
 	result := u256One
 	base := *a
+	u256Reduce(&base, n)
 
 	// Pre-build ymod buffers with modulus in upper half (reused across iterations)
 	var baseYmod [16]uint32
@@ -99,7 +123,8 @@ func u256ModInverse(a *u256, n *u256) u256 {
 }
 
 // uint256ModMul computes (a * b) % modulus using the zkVM precompile.
-// Convenience wrapper that converts big.Int ↔ u256.
+// Convenience wrapper that converts big.Int ↔ u256. a is reduced first when it
+// is not below the modulus, so the product meets the precompile's bound for any b.
 func uint256ModMul(a, b, modulus *big.Int) *big.Int {
 	aU := bigToLE8(a)
 	bU := bigToLE8(b)
@@ -110,6 +135,8 @@ func uint256ModMul(a, b, modulus *big.Int) *big.Int {
 	copy(ymod[8:16], mU[:])
 
 	x := u256(aU)
+	m := u256(mU)
+	u256Reduce(&x, &m)
 	u256ModMul(&x, &ymod)
 
 	return le8ToBig([8]uint32(x))
