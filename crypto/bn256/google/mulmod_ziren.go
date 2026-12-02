@@ -35,9 +35,34 @@ func encodeBigIntToU32LE(v *big.Int, out *[8]uint32) {
 	}
 }
 
-// bigIntToU32LE canonicalizes BN254 inputs to [0, P) before limb encoding.
+// bigIntToU32LE encodes v as its canonical representative in [0, P).
+// Negative or wider-than-256-bit inputs take big.Int Mod; inputs in
+// [P, 2^256) are reduced with one SyscallUint256Mul, which is far cheaper
+// than software division on MIPS.
 func bigIntToU32LE(v *big.Int, out *[8]uint32) {
-	encodeBigIntToU32LE(canonicalizeBN254Element(v), out)
+	if v.Sign() < 0 || v.BitLen() > 256 {
+		v = new(big.Int).Mod(v, P)
+	}
+	encodeBigIntToU32LE(v, out)
+	reduceBelowP(out)
+}
+
+// reduceBelowP replaces x with x mod P when x >= P, as x * 1 mod P through
+// SyscallUint256Mul.  The multiplier 1 is below P, so the precompile can
+// prove the call for every x below 2^256.
+func reduceBelowP(x *[8]uint32) {
+	for i := 7; i >= 0; i-- {
+		if x[i] != p_u32[i] {
+			if x[i] < p_u32[i] {
+				return
+			}
+			break
+		}
+	}
+	var ymod [16]uint32
+	ymod[0] = 1
+	copy(ymod[8:16], p_u32[:])
+	zkvm_runtime.SyscallUint256Mul(unsafe.Pointer(&x[0]), unsafe.Pointer(&ymod[0]))
 }
 
 func u32LEtoBigInt(v *[8]uint32) *big.Int {
@@ -52,14 +77,6 @@ func u32LEtoBigInt(v *[8]uint32) *big.Int {
 		buf[i], buf[j] = buf[j], buf[i]
 	}
 	return new(big.Int).SetBytes(buf[:])
-}
-
-// canonicalizeBN254Element returns the canonical field representative in [0, P).
-func canonicalizeBN254Element(v *big.Int) *big.Int {
-	if v.Sign() >= 0 && v.Cmp(P) < 0 {
-		return v
-	}
-	return new(big.Int).Mod(v, P)
 }
 
 // --- Field operations using BN254 Fp syscalls ---
