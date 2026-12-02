@@ -47,6 +47,16 @@ type StateProcessor struct {
 	chain ChainContext // Chain context interface
 }
 
+// SubblockOpts configures segmented (subblock) execution.
+//
+// When executing a block in multiple segments, only the final segment should
+// perform end-of-block operations such as Prague request processing and
+// consensus-engine finalization (rewards, withdrawals, etc).
+type SubblockOpts struct {
+	// IsLast controls whether post-execution processing and finalization is run.
+	IsLast bool
+}
+
 // NewStateProcessor initialises a new StateProcessor.
 func NewStateProcessor(chain ChainContext) *StateProcessor {
 	return &StateProcessor{
@@ -57,6 +67,13 @@ func NewStateProcessor(chain ChainContext) *StateProcessor {
 // chainConfig returns the chain configuration.
 func (p *StateProcessor) chainConfig() *params.ChainConfig {
 	return p.chain.Config()
+}
+
+// ProcessSubblock processes a block segment sequentially. If opts.IsLast is
+// false, it skips end-of-block operations (withdrawals, Prague requests and
+// consensus finalization).
+func (p *StateProcessor) ProcessSubblock(ctx context.Context, block *types.Block, statedb *state.StateDB, cfg vm.Config, opts SubblockOpts) (*ProcessResult, error) {
+	return p.processSequential(ctx, block, statedb, nil, nil, cfg, nil, nil, opts.IsLast)
 }
 
 // Process processes the state changes according to the Ethereum rules by running
@@ -73,6 +90,13 @@ func (p *StateProcessor) Process(ctx context.Context, block *types.Block, stated
 		return p.processParallel(ctx, block, statedb, jumpDestCache, precompileCache, cfg, stats)
 	}
 	log.Debug("Executing block", "number", block.NumberU64(), "hash", block.Hash(), "path", "sequential", "reason", reason)
+	return p.processSequential(ctx, block, statedb, jumpDestCache, precompileCache, cfg, execIndex, stats, true)
+}
+
+// processSequential runs the block's transactions one after another. When
+// finalize is false it skips the end-of-block operations (withdrawals,
+// Prague requests and consensus-engine finalization).
+func (p *StateProcessor) processSequential(ctx context.Context, block *types.Block, statedb *state.StateDB, jumpDestCache vm.JumpDestCache, precompileCache *vm.PrecompileCache, cfg vm.Config, execIndex *atomic.Int64, stats *ProcessStats, finalize bool) (*ProcessResult, error) {
 	var (
 		start       = time.Now()
 		config      = p.chainConfig()
@@ -138,15 +162,22 @@ func (p *StateProcessor) Process(ctx context.Context, block *types.Block, stated
 		allLogs = append(allLogs, receipt.Logs...)
 		blockAccessList.Merge(bal)
 	}
-	requests, bal, err := PostExecution(ctx, config, block.Number(), block.Time(), allLogs, block.Withdrawals(), evm, uint32(len(block.Transactions())+1))
-	if err != nil {
-		return nil, err
-	}
-	blockAccessList.Merge(bal)
+	var requests [][]byte
+	if finalize {
+		var (
+			postAccessList *bal.ConstructionBlockAccessList
+			err            error
+		)
+		requests, postAccessList, err = PostExecution(ctx, config, block.Number(), block.Time(), allLogs, block.Withdrawals(), evm, uint32(len(block.Transactions())+1))
+		if err != nil {
+			return nil, err
+		}
+		blockAccessList.Merge(postAccessList)
 
-	// Finalize the block, applying any consensus engine specific extras
-	// (e.g. block rewards).
-	p.chain.Engine().Finalize(p.chain, header, tracingStateDB, block.Body())
+		// Finalize the block, applying any consensus engine specific extras
+		// (e.g. block rewards).
+		p.chain.Engine().Finalize(p.chain, header, tracingStateDB, block.Body())
+	}
 
 	// The access list is final, let the pipeline encode it while the block is
 	// validated.
