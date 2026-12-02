@@ -609,6 +609,7 @@ func (c *zirenModExpPrecompile) Run(input []byte) ([]byte, error) {
 	// result = 1
 	result := [8]uint32{1, 0, 0, 0, 0, 0, 0, 0}
 	base := baseU
+	u32LEReduce(&base, &modU)
 
 	// Prepare ymod buffers: [0:8] = operand, [8:16] = modulus
 	var baseYmod, resultYmod [16]uint32
@@ -627,6 +628,31 @@ func (c *zirenModExpPrecompile) Run(input []byte) ([]byte, error) {
 	// Convert result back to big-endian bytes
 	out := u32LEtoBE(&result)
 	return common.LeftPadBytes(out, int(modLen)), nil
+}
+
+// u32LELess reports whether a < b for little-endian [8]uint32 limbs.
+func u32LELess(a, b *[8]uint32) bool {
+	for i := 7; i >= 0; i-- {
+		if a[i] != b[i] {
+			return a[i] < b[i]
+		}
+	}
+	return false
+}
+
+// u32LEReduce sets x to x mod m when x >= m (m != 0), with one multiplication
+// by 1. The precompile proves x * y mod m only when floor(x * y / m) < 2^256,
+// which holds whenever one operand is below m; x * 1 always does. The MODEXP
+// base comes in raw, so it is reduced once and every later product of the
+// square-and-multiply loop has an operand below m.
+func u32LEReduce(x, m *[8]uint32) {
+	if u32LELess(x, m) {
+		return
+	}
+	var oneMod [16]uint32
+	oneMod[0] = 1
+	copy(oneMod[8:16], m[:])
+	zkvm_runtime.SyscallUint256Mul(unsafe.Pointer(x), unsafe.Pointer(&oneMod))
 }
 
 // beToU32LE converts big-endian bytes (up to 32) to [8]uint32 little-endian limbs.
