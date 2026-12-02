@@ -11,6 +11,7 @@ import (
 
 	"github.com/ProjectZKM/Ziren/crates/go-runtime/zkvm_runtime"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/internal/ziren"
 )
 
 // ---------------------------------------------------------------------------
@@ -55,9 +56,9 @@ func bn254Add(p, q *zkvm_runtime.Bn254G1Point) {
 	case bn254IsInfinity(p):
 		*p = *q
 	case [8]uint32(p[0:8]) != [8]uint32(q[0:8]):
-		zkvm_runtime.Bn254G1Add(p, q)
+		ziren.Bn254Add(unsafe.Pointer(p), unsafe.Pointer(q))
 	case [8]uint32(p[8:16]) == [8]uint32(q[8:16]):
-		zkvm_runtime.Bn254G1Double(p) // y != 0: G1 has odd order
+		ziren.Bn254Double(unsafe.Pointer(p)) // y != 0: G1 has odd order
 	default:
 		*p = zkvm_runtime.Bn254G1Point{}
 	}
@@ -75,7 +76,7 @@ func bn254ScalarMul(p *zkvm_runtime.Bn254G1Point, k *big.Int) zkvm_runtime.Bn254
 	k = new(big.Int).Mod(k, bn254OrderR)
 	for i := k.BitLen() - 1; i >= 0; i-- {
 		if !bn254IsInfinity(&acc) {
-			zkvm_runtime.Bn254G1Double(&acc)
+			ziren.Bn254Double(unsafe.Pointer(&acc))
 		}
 		if k.Bit(i) == 1 {
 			bn254Add(&acc, p)
@@ -238,9 +239,9 @@ func bls12381Add(p, q *zkvm_runtime.Bls12381G1Point) {
 	case bls12381IsInfinity(p):
 		*p = *q
 	case [12]uint32(p[0:12]) != [12]uint32(q[0:12]):
-		zkvm_runtime.Bls12381G1Add(p, q)
+		ziren.Bls12381Add(unsafe.Pointer(p), unsafe.Pointer(q))
 	case [12]uint32(p[12:24]) == [12]uint32(q[12:24]):
-		zkvm_runtime.Bls12381G1Double(p) // y != 0: the curve has odd order
+		ziren.Bls12381Double(unsafe.Pointer(p)) // y != 0: the curve has odd order
 	default:
 		*p = zkvm_runtime.Bls12381G1Point{}
 	}
@@ -255,7 +256,7 @@ func bls12381ScalarMul(p *zkvm_runtime.Bls12381G1Point, k *big.Int) zkvm_runtime
 	}
 	for i := k.BitLen() - 1; i >= 0; i-- {
 		if !bls12381IsInfinity(&acc) {
-			zkvm_runtime.Bls12381G1Double(&acc)
+			ziren.Bls12381Double(unsafe.Pointer(&acc))
 		}
 		if k.Bit(i) == 1 {
 			bls12381Add(&acc, p)
@@ -391,14 +392,14 @@ func (p *p256Point) add(q *p256Point) {
 		}
 		return
 	}
-	zkvm_runtime.SyscallSecp256r1Add(unsafe.Pointer(p), unsafe.Pointer(q))
+	ziren.Secp256r1Add(unsafe.Pointer(p), unsafe.Pointer(q))
 }
 
 func (p *p256Point) double() {
 	if p.isIdentity() {
 		return
 	}
-	zkvm_runtime.SyscallSecp256r1Double(unsafe.Pointer(p), unsafe.Pointer(nil))
+	ziren.Secp256r1Double(unsafe.Pointer(p))
 }
 
 func p256ScalarMul(base *p256Point, scalar *big.Int) p256Point {
@@ -619,10 +620,10 @@ func (c *zirenModExpPrecompile) Run(input []byte) ([]byte, error) {
 	for i := 0; i < nBits; i++ {
 		if expBig.Bit(i) == 1 {
 			copy(resultYmod[0:8], base[:])
-			zkvm_runtime.SyscallUint256Mul(unsafe.Pointer(&result), unsafe.Pointer(&resultYmod))
+			ziren.Uint256Mul(unsafe.Pointer(&result), unsafe.Pointer(&resultYmod))
 		}
 		copy(baseYmod[0:8], base[:])
-		zkvm_runtime.SyscallUint256Mul(unsafe.Pointer(&base), unsafe.Pointer(&baseYmod))
+		ziren.Uint256Mul(unsafe.Pointer(&base), unsafe.Pointer(&baseYmod))
 	}
 
 	// Convert result back to big-endian bytes
@@ -652,7 +653,7 @@ func u32LEReduce(x, m *[8]uint32) {
 	var oneMod [16]uint32
 	oneMod[0] = 1
 	copy(oneMod[8:16], m[:])
-	zkvm_runtime.SyscallUint256Mul(unsafe.Pointer(x), unsafe.Pointer(&oneMod))
+	ziren.Uint256Mul(unsafe.Pointer(x), unsafe.Pointer(&oneMod))
 }
 
 // beToU32LE converts big-endian bytes (up to 32) to [8]uint32 little-endian limbs.

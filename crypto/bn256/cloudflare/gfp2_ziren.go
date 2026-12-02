@@ -5,7 +5,7 @@ package bn256
 import (
 	"unsafe"
 
-	"github.com/ProjectZKM/Ziren/crates/go-runtime/zkvm_runtime"
+	"github.com/ethereum/go-ethereum/internal/ziren"
 )
 
 // gfP2 implements a field of size p² as a quadratic extension of the base field
@@ -89,7 +89,7 @@ func (e *gfP2) Add(a, b *gfP2) *gfP2 {
 	// Fp2Add preserves Montgomery form: (a*R + b*R) = (a+b)*R
 	sa := fp2FromGfP2(a)
 	sb := fp2FromGfP2(b)
-	zkvm_runtime.SyscallBn254Fp2Add(unsafe.Pointer(&sa), unsafe.Pointer(&sb))
+	ziren.Bn254Fp2Add(unsafe.Pointer(&sa), unsafe.Pointer(&sb))
 	fp2ToGfP2(&sa, e)
 	return e
 }
@@ -98,7 +98,7 @@ func (e *gfP2) Sub(a, b *gfP2) *gfP2 {
 	// Fp2Sub preserves Montgomery form: (a*R - b*R) = (a-b)*R
 	sa := fp2FromGfP2(a)
 	sb := fp2FromGfP2(b)
-	zkvm_runtime.SyscallBn254Fp2Sub(unsafe.Pointer(&sa), unsafe.Pointer(&sb))
+	ziren.Bn254Fp2Sub(unsafe.Pointer(&sa), unsafe.Pointer(&sb))
 	fp2ToGfP2(&sa, e)
 	return e
 }
@@ -107,21 +107,22 @@ func (e *gfP2) Sub(a, b *gfP2) *gfP2 {
 //
 // Inputs are in Montgomery form: a = (ax*R, ay*R), b = (bx*R, by*R).
 // The Fp2Mul syscall does plain modular arithmetic:
-//   c0 = a0*b0 - a1*b1 mod p
-//   c1 = a0*b1 + a1*b0 mod p
+//
+//	c0 = a0*b0 - a1*b1 mod p
+//	c1 = a0*b1 + a1*b0 mod p
 //
 // With Montgomery inputs: c0 = ay*R*by*R - ax*R*bx*R = (ay*by - ax*bx)*R² mod p
 // We need (ay*by - ax*bx)*R mod p, so we multiply each component by R^{-1}.
 func (e *gfP2) Mul(a, b *gfP2) *gfP2 {
 	sa := fp2FromGfP2(a)
 	sb := fp2FromGfP2(b)
-	zkvm_runtime.SyscallBn254Fp2Mul(unsafe.Pointer(&sa), unsafe.Pointer(&sb))
+	ziren.Bn254Fp2Mul(unsafe.Pointer(&sa), unsafe.Pointer(&sb))
 
 	// Result is in R² form, correct to R form by multiplying each component by R^{-1}
 	var rInv [8]uint32
 	*(*[4]uint64)(unsafe.Pointer(&rInv)) = rN1Plain
-	zkvm_runtime.SyscallBn254FpMul(unsafe.Pointer(&sa[0]), unsafe.Pointer(&rInv))
-	zkvm_runtime.SyscallBn254FpMul(unsafe.Pointer(&sa[8]), unsafe.Pointer(&rInv))
+	ziren.Bn254FpMul(unsafe.Pointer(&sa[0]), unsafe.Pointer(&rInv))
+	ziren.Bn254FpMul(unsafe.Pointer(&sa[8]), unsafe.Pointer(&rInv))
 
 	fp2ToGfP2(&sa, e)
 	return e

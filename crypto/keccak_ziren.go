@@ -21,8 +21,8 @@ package crypto
 import (
 	"unsafe"
 
-	"github.com/ProjectZKM/Ziren/crates/go-runtime/zkvm_runtime"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/internal/ziren"
 )
 
 // zirenKeccak256 hashes the concatenation of chunks with one KECCAK_SPONGE
@@ -54,12 +54,12 @@ func zirenKeccak256(chunks ...[]byte) (out [32]byte) {
 	buf[last+n%136] ^= 0x01
 	buf[last+135] ^= 0x80
 	res[16] = uint32(blocks * 36)
-	zkvm_runtime.SyscallKeccakSponge(unsafe.Pointer(&words[0]), unsafe.Pointer(&res[0]))
+	ziren.KeccakSponge(unsafe.Pointer(&words[0]), unsafe.Pointer(&res[0]))
 	*(*[8]uint32)(unsafe.Pointer(&out)) = *(*[8]uint32)(unsafe.Pointer(&res[0]))
 	return out
 }
 
-// zirenKeccakState implements the KeccakState interface using the Ziren zkvm_runtime.
+// zirenKeccakState implements the KeccakState interface using the Ziren KECCAK_SPONGE precompile.
 // It accumulates data written to it and uses the zkvm's Keccak256 system call for hashing.
 type zirenKeccakState struct {
 	buf    []byte   // accumulated data
@@ -116,7 +116,7 @@ func (s *zirenKeccakState) computeHashIfNeeded() {
 }
 
 // NewKeccakState creates a new KeccakState
-// This uses a Ziren-optimized implementation that leverages the zkvm_runtime.Keccak256 system call.
+// This uses a Ziren-optimized implementation that uses the KECCAK_SPONGE precompile.
 func NewKeccakState() KeccakState {
 	return newZirenKeccakState()
 }

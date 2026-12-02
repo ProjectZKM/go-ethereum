@@ -5,7 +5,7 @@ package bn256
 import (
 	"unsafe"
 
-	"github.com/ProjectZKM/Ziren/crates/go-runtime/zkvm_runtime"
+	"github.com/ethereum/go-ethereum/internal/ziren"
 )
 
 // rN1Plain is R^{-1} mod p in plain (non-Montgomery) form.
@@ -65,7 +65,7 @@ func gfpAdd(c, a, b *gfP) {
 	var ac, bc [8]uint32
 	*(*[4]uint64)(unsafe.Pointer(&ac)) = *a
 	*(*[4]uint64)(unsafe.Pointer(&bc)) = *b
-	zkvm_runtime.SyscallBn254FpAdd(unsafe.Pointer(&ac), unsafe.Pointer(&bc))
+	ziren.Bn254FpAdd(unsafe.Pointer(&ac), unsafe.Pointer(&bc))
 	*c = *(*gfP)(unsafe.Pointer(&ac))
 }
 
@@ -73,7 +73,7 @@ func gfpSub(c, a, b *gfP) {
 	var ac, bc [8]uint32
 	*(*[4]uint64)(unsafe.Pointer(&ac)) = *a
 	*(*[4]uint64)(unsafe.Pointer(&bc)) = *b
-	zkvm_runtime.SyscallBn254FpSub(unsafe.Pointer(&ac), unsafe.Pointer(&bc))
+	ziren.Bn254FpSub(unsafe.Pointer(&ac), unsafe.Pointer(&bc))
 	*c = *(*gfP)(unsafe.Pointer(&ac))
 }
 
@@ -105,7 +105,7 @@ func gfpInvertZiren(e, f *gfP) {
 	*(*[4]uint64)(unsafe.Pointer(&plain)) = *f
 	var rInvArr [8]uint32
 	*(*[4]uint64)(unsafe.Pointer(&rInvArr)) = rN1Plain
-	zkvm_runtime.SyscallBn254FpMul(unsafe.Pointer(&plain), unsafe.Pointer(&rInvArr))
+	ziren.Bn254FpMul(unsafe.Pointer(&plain), unsafe.Pointer(&rInvArr))
 
 	// Step 2: Square-and-multiply
 	result := [8]uint32{1, 0, 0, 0, 0, 0, 0, 0}
@@ -119,17 +119,16 @@ func gfpInvertZiren(e, f *gfP) {
 		bitIdx := uint(i % 32)
 		if (exp[wordIdx]>>bitIdx)&1 == 1 {
 			copy(resultYmod[0:8], base[:])
-			zkvm_runtime.SyscallUint256Mul(unsafe.Pointer(&result), unsafe.Pointer(&resultYmod))
+			ziren.Uint256Mul(unsafe.Pointer(&result), unsafe.Pointer(&resultYmod))
 		}
 		copy(baseYmod[0:8], base[:])
-		zkvm_runtime.SyscallUint256Mul(unsafe.Pointer(&base), unsafe.Pointer(&baseYmod))
+		ziren.Uint256Mul(unsafe.Pointer(&base), unsafe.Pointer(&baseYmod))
 	}
 
 	// Step 3: Montgomery encode. The syscall is a plain modular multiply, so
 	// encode with the Montgomery gfpMul: result * R^2 * R^{-1} = result * R.
 	gfpMul(e, (*gfP)(unsafe.Pointer(&result)), r2)
 }
-
 
 func gfpMul(c, a, b *gfP) {
 	// Montgomery multiplication: c = a * b * R^{-1} mod p
@@ -142,12 +141,12 @@ func gfpMul(c, a, b *gfP) {
 	*(*[4]uint64)(unsafe.Pointer(&bc)) = *b
 
 	// Step 1: ac = a * b mod p
-	zkvm_runtime.SyscallBn254FpMul(unsafe.Pointer(&ac), unsafe.Pointer(&bc))
+	ziren.Bn254FpMul(unsafe.Pointer(&ac), unsafe.Pointer(&bc))
 
 	// Step 2: ac = ac * R^{-1} mod p
 	var rInv [8]uint32
 	*(*[4]uint64)(unsafe.Pointer(&rInv)) = rN1Plain
-	zkvm_runtime.SyscallBn254FpMul(unsafe.Pointer(&ac), unsafe.Pointer(&rInv))
+	ziren.Bn254FpMul(unsafe.Pointer(&ac), unsafe.Pointer(&rInv))
 
 	*c = *(*gfP)(unsafe.Pointer(&ac))
 }

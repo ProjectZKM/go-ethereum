@@ -28,7 +28,7 @@ import (
 	"math/bits"
 	"unsafe"
 
-	"github.com/ProjectZKM/Ziren/crates/go-runtime/zkvm_runtime"
+	"github.com/ethereum/go-ethereum/internal/ziren"
 )
 
 // secp256k1 curve constants (prefixed to avoid collision with crypto.go)
@@ -52,7 +52,7 @@ var u256One = u256{1, 0, 0, 0, 0, 0, 0, 0}
 // u256ModMul computes x = (x * y) % modulus in-place using the zkVM precompile.
 // ymod must contain [8]u32 y followed by [8]u32 modulus.
 func u256ModMul(x *u256, ymod *[16]uint32) {
-	zkvm_runtime.SyscallUint256Mul(unsafe.Pointer(x), unsafe.Pointer(ymod))
+	ziren.Uint256Mul(unsafe.Pointer(x), unsafe.Pointer(ymod))
 }
 
 // u256Less reports whether a < b.
@@ -237,7 +237,7 @@ func (p *affinePoint) add(q *affinePoint) {
 		}
 		return
 	}
-	zkvm_runtime.SyscallSecp256k1Add(unsafe.Pointer(p), unsafe.Pointer(q))
+	ziren.Secp256k1Add(unsafe.Pointer(p), unsafe.Pointer(q))
 }
 
 // double performs p = 2*p using the zkVM precompile.
@@ -245,7 +245,7 @@ func (p *affinePoint) double() {
 	if p.isIdentity() {
 		return
 	}
-	zkvm_runtime.SyscallSecp256k1Double(unsafe.Pointer(p), unsafe.Pointer(nil))
+	ziren.Secp256k1Double(unsafe.Pointer(p))
 }
 
 // scalarMul computes p = scalar * p using double-and-add (LSB first).
@@ -308,6 +308,7 @@ func scalarMulGTable(u1 *big.Int) affinePoint {
 //   - u1*G via precomputed gTable: 0 doubles, ~128 adds
 //   - u2*R via scalarMul: ~256 doubles, ~128 adds
 //   - final addition: 1 add
+//
 // Total: ~256 doubles + ~257 adds
 func ecrecoverMultiMul(R *affinePoint, u1, u2 *big.Int) affinePoint {
 	p1 := scalarMulGTable(u1)
@@ -343,7 +344,7 @@ func decompress(pubkey []byte) (*big.Int, *big.Int, error) {
 	xLE := bigToLE8(xBig)
 	copy(pt[8:16], xLE[:])
 
-	zkvm_runtime.SyscallSecp256k1Decompress(unsafe.Pointer(&pt[0]), isOdd)
+	ziren.Secp256k1Decompress(unsafe.Pointer(&pt[0]), isOdd)
 
 	// After syscall: pt[0..8] = Y in LE uint32, pt[8..16] = X in LE uint32
 	y := le8ToBig([8]uint32(pt[0:8]))

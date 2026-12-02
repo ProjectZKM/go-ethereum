@@ -8,7 +8,7 @@ import (
 	"os"
 	"unsafe"
 
-	"github.com/ProjectZKM/Ziren/crates/go-runtime/zkvm_runtime"
+	"github.com/ethereum/go-ethereum/internal/ziren"
 )
 
 // p_u32 is BN254 prime P in [8]uint32 LE for SyscallUint256Mul modulus.
@@ -62,7 +62,7 @@ func reduceBelowP(x *[8]uint32) {
 	var ymod [16]uint32
 	ymod[0] = 1
 	copy(ymod[8:16], p_u32[:])
-	zkvm_runtime.SyscallUint256Mul(unsafe.Pointer(&x[0]), unsafe.Pointer(&ymod[0]))
+	ziren.Uint256Mul(unsafe.Pointer(&x[0]), unsafe.Pointer(&ymod[0]))
 }
 
 func u32LEtoBigInt(v *[8]uint32) *big.Int {
@@ -91,7 +91,7 @@ func fieldMul(a, b *big.Int) *big.Int {
 	copy(ymod[0:8], bU[:])
 	copy(ymod[8:16], p_u32[:])
 
-	zkvm_runtime.SyscallUint256Mul(unsafe.Pointer(&aU[0]), unsafe.Pointer(&ymod[0]))
+	ziren.Uint256Mul(unsafe.Pointer(&aU[0]), unsafe.Pointer(&ymod[0]))
 	return u32LEtoBigInt(&aU)
 }
 
@@ -100,7 +100,7 @@ func fieldAdd(a, b *big.Int) *big.Int {
 	var aU, bU [8]uint32
 	bigIntToU32LE(a, &aU)
 	bigIntToU32LE(b, &bU)
-	zkvm_runtime.SyscallBn254FpAdd(unsafe.Pointer(&aU), unsafe.Pointer(&bU))
+	ziren.Bn254FpAdd(unsafe.Pointer(&aU), unsafe.Pointer(&bU))
 	return u32LEtoBigInt(&aU)
 }
 
@@ -109,7 +109,7 @@ func fieldSub(a, b *big.Int) *big.Int {
 	var aU, bU [8]uint32
 	bigIntToU32LE(a, &aU)
 	bigIntToU32LE(b, &bU)
-	zkvm_runtime.SyscallBn254FpSub(unsafe.Pointer(&aU), unsafe.Pointer(&bU))
+	ziren.Bn254FpSub(unsafe.Pointer(&aU), unsafe.Pointer(&bU))
 	return u32LEtoBigInt(&aU)
 }
 
@@ -133,10 +133,10 @@ func fieldModInverse(a *big.Int) *big.Int {
 		bitIdx := uint(i % 32)
 		if (pMinus2[wordIdx]>>bitIdx)&1 == 1 {
 			copy(resultYmod[0:8], base[:])
-			zkvm_runtime.SyscallUint256Mul(unsafe.Pointer(&result), unsafe.Pointer(&resultYmod))
+			ziren.Uint256Mul(unsafe.Pointer(&result), unsafe.Pointer(&resultYmod))
 		}
 		copy(baseYmod[0:8], base[:])
-		zkvm_runtime.SyscallUint256Mul(unsafe.Pointer(&base), unsafe.Pointer(&baseYmod))
+		ziren.Uint256Mul(unsafe.Pointer(&base), unsafe.Pointer(&baseYmod))
 	}
 
 	return u32LEtoBigInt(&result)
@@ -149,7 +149,7 @@ func fieldReduce(v *big.Int) *big.Int {
 	var aU [8]uint32
 	bigIntToU32LE(v, &aU)
 	var zero [8]uint32
-	zkvm_runtime.SyscallBn254FpAdd(unsafe.Pointer(&aU), unsafe.Pointer(&zero))
+	ziren.Bn254FpAdd(unsafe.Pointer(&aU), unsafe.Pointer(&zero))
 	return u32LEtoBigInt(&aU)
 }
 
