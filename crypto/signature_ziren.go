@@ -227,9 +227,14 @@ func (p *affinePoint) add(q *affinePoint) {
 	if q.isIdentity() {
 		return
 	}
-	// If p == q, use double instead
-	if *p == *q {
-		p.double()
+	// Equal x: q is p (double) or -p (the sum is the identity). The
+	// precompile proves neither case.
+	if [8]uint32(p[0:8]) == [8]uint32(q[0:8]) {
+		if [8]uint32(p[8:16]) == [8]uint32(q[8:16]) {
+			p.double()
+		} else {
+			*p = affinePoint{}
+		}
 		return
 	}
 	zkvm_runtime.SyscallSecp256k1Add(unsafe.Pointer(p), unsafe.Pointer(q))
@@ -321,6 +326,11 @@ func decompress(pubkey []byte) (*big.Int, *big.Int, error) {
 		return nil, nil, errors.New("invalid compressed public key prefix")
 	}
 	isOdd := uint32(prefix & 1)
+	// The precompile fails the whole execution on an x that is not on the
+	// curve, so reject such keys here, as the other backends do.
+	if !secp256k1HasX(new(big.Int).SetBytes(pubkey[1:33])) {
+		return nil, nil, errors.New("invalid public key: x is not on the curve")
+	}
 
 	// The executor expects memory layout: [Y (output)][X (input)]
 	// Both as [8]uint32 in little-endian limb order.
@@ -341,152 +351,20 @@ func decompress(pubkey []byte) (*big.Int, *big.Int, error) {
 	return x, y, nil
 }
 
-// ---------------------------------------------------------------------------
-// Montgomery batch inversion
-// ---------------------------------------------------------------------------
-
-// batchModInverse computes the modular inverse of each element in vals mod n,
-// using Montgomery's trick: only 1 actual inversion + 3(N-1) modular multiplications.
-func batchModInverse(vals []*big.Int, n *big.Int) []*big.Int {
-	k := len(vals)
-	if k == 0 {
-		return nil
-	}
-	if k == 1 {
-		return []*big.Int{uint256ModInverse(vals[0], n)}
-	}
-
-	// Step 1: compute prefix products
-	// prefix[i] = vals[0] * vals[1] * ... * vals[i] mod n
-	prefix := make([]*big.Int, k)
-	prefix[0] = new(big.Int).Set(vals[0])
-	for i := 1; i < k; i++ {
-		prefix[i] = uint256ModMul(prefix[i-1], vals[i], n)
-	}
-
-	// Step 2: invert the total product (only 1 ModInverse!)
-	inv := uint256ModInverse(prefix[k-1], n)
-
-	// Step 3: compute individual inverses by "peeling off" from the right
-	result := make([]*big.Int, k)
-	for i := k - 1; i > 0; i-- {
-		// result[i] = inv * prefix[i-1]  (inv currently = (vals[i]*...*vals[k-1])^{-1})
-		result[i] = uint256ModMul(inv, prefix[i-1], n)
-		// inv = inv * vals[i] = (vals[i-1]*...*vals[k-1])^{-1} * vals[i] ... no
-		// Actually: inv = inv * vals[i] → becomes inverse of prefix[i-1]
-		inv = uint256ModMul(inv, vals[i], n)
-	}
-	result[0] = inv
-
-	return result
-}
-
-// BatchEcrecover pre-recovers all transaction senders using batch modular inversion.
-// This replaces N independent ModInverse operations (each ~450 uint256_mul) with
-// 1 ModInverse + 3(N-1) ModMul, saving ~99% of uint256_mul syscalls.
-//
-// Returns a slice of uncompressed public keys (65 bytes each), or nil entries on error.
-func BatchEcrecover(hashes [][]byte, sigs [][]byte) [][]byte {
-	n := len(hashes)
-	if n != len(sigs) || n == 0 {
-		return nil
-	}
-
-	type ecrecoverInput struct {
-		hash []byte
-		r    *big.Int
-		s    *big.Int
-		v    byte
-	}
-
-	// Parse all signatures
-	inputs := make([]ecrecoverInput, n)
-	rVals := make([]*big.Int, n)
-	for i := 0; i < n; i++ {
-		if len(sigs[i]) != SignatureLength || len(hashes[i]) != DigestLength {
-			continue
-		}
-		inputs[i].hash = hashes[i]
-		inputs[i].r = new(big.Int).SetBytes(sigs[i][:32])
-		inputs[i].s = new(big.Int).SetBytes(sigs[i][32:64])
-		inputs[i].v = sigs[i][RecoveryIDOffset]
-		rVals[i] = inputs[i].r
-	}
-
-	// Batch compute all r^{-1} mod N
-	rInvs := batchModInverse(rVals, zirenSecp256k1N)
-
-	// Now recover each public key using pre-computed r^{-1}
-	results := make([][]byte, n)
-	G := newAffinePoint(zirenSecp256k1Gx, zirenSecp256k1Gy)
-
-	for i := 0; i < n; i++ {
-		in := inputs[i]
-		if in.r == nil || in.r.Sign() == 0 || rInvs[i] == nil || rInvs[i].Sign() == 0 {
-			continue
-		}
-
-		// Decompress R
-		compressed := make([]byte, 33)
-		if in.v == 0 {
-			compressed[0] = 0x02
-		} else {
-			compressed[0] = 0x03
-		}
-		rBytes := in.r.Bytes()
-		copy(compressed[33-len(rBytes):], rBytes)
-		rxDec, ryDec, err := decompress(compressed)
-		if err != nil {
-			continue
-		}
-		R := newAffinePoint(rxDec, ryDec)
-
-		// u1 = -hash * rInv mod N
-		e := new(big.Int).SetBytes(in.hash)
-		negE := new(big.Int).Sub(zirenSecp256k1N, new(big.Int).Mod(e, zirenSecp256k1N))
-		u1 := uint256ModMul(negE, rInvs[i], zirenSecp256k1N)
-
-		// u2 = s * rInv mod N
-		u2 := uint256ModMul(in.s, rInvs[i], zirenSecp256k1N)
-
-		// Q = u1*G + u2*R
-		p1 := shamirMultiMul(&G, &R, u1, u2)
-		if p1.isIdentity() {
-			continue
-		}
-
-		// Return uncompressed public key
-		ret := make([]byte, 65)
-		ret[0] = 0x04
-		xBytes := p1.x().Bytes()
-		yBytes := p1.y().Bytes()
-		copy(ret[1+32-len(xBytes):33], xBytes)
-		copy(ret[33+32-len(yBytes):65], yBytes)
-		results[i] = ret
-	}
-
-	return results
-}
-
 // recoverPublicKey implements ECDSA public key recovery for secp256k1.
 // Given (r, s, v, hash), it recovers the public key.
 func recoverPublicKey(hash []byte, r, s *big.Int, v byte) (*big.Int, *big.Int, error) {
-	// 1. Compute R point from r
-	//    R.x = r (+ N*recid for recid >= 2, but Ethereum only uses v=0,1)
-	rx := new(big.Int).Set(r)
-	if rx.Cmp(zirenSecp256k1P) >= 0 {
-		return nil, nil, errors.New("invalid signature: r >= P")
+	// 1. Compute R point from r and the recovery id
+	rx, odd, err := secp256k1RecoveryX(r, v)
+	if err != nil {
+		return nil, nil, err
 	}
-
-	// Compress R to get the 33-byte compressed point
 	compressed := make([]byte, 33)
-	if v == 0 {
-		compressed[0] = 0x02
-	} else {
+	compressed[0] = 0x02
+	if odd {
 		compressed[0] = 0x03
 	}
-	rBytes := rx.Bytes()
-	copy(compressed[33-len(rBytes):], rBytes)
+	rx.FillBytes(compressed[1:])
 
 	// Decompress to get R = (rx, ry)
 	rxDec, ryDec, err := decompress(compressed)
@@ -573,7 +451,7 @@ func Sign(hash []byte, prv *ecdsa.PrivateKey) ([]byte, error) {
 // VerifySignature checks that the given public key created signature over hash.
 // Uses software verification (no precompile needed as this is less common in block validation).
 func VerifySignature(pubkey, hash, signature []byte) bool {
-	if len(signature) != 64 {
+	if len(signature) != 64 || len(hash) != DigestLength {
 		return false
 	}
 	// Parse public key
@@ -589,6 +467,9 @@ func VerifySignature(pubkey, hash, signature []byte) bool {
 		}
 		x = new(big.Int).SetBytes(pubkey[1:33])
 		y = new(big.Int).SetBytes(pubkey[33:65])
+		if !secp256k1IsOnCurve(x, y) {
+			return false
+		}
 	case 0x02, 0x03: // compressed
 		var err error
 		x, y, err = decompress(pubkey)
