@@ -5,7 +5,7 @@ package bn256
 import (
 	"unsafe"
 
-	"github.com/ProjectZKM/Ziren/crates/go-runtime/zkvm_runtime"
+	"github.com/ethereum/go-ethereum/internal/ziren"
 )
 
 // rN1Plain is R^{-1} mod p in plain (non-Montgomery) form.
@@ -60,21 +60,30 @@ func gfpNeg(c, a *gfP) {
 	}
 }
 
+// The field precompiles write their result over the first operand, which must
+// not be the second one. gfP is [4]uint64 little endian, so on mipsle its
+// memory is the [8]uint32 operand the precompiles take.
+
 func gfpAdd(c, a, b *gfP) {
-	// gfP [4]uint64 LE = [8]uint32 LE in memory on mipsle
-	var ac, bc [8]uint32
-	*(*[4]uint64)(unsafe.Pointer(&ac)) = *a
-	*(*[4]uint64)(unsafe.Pointer(&bc)) = *b
-	zkvm_runtime.SyscallBn254FpAdd(unsafe.Pointer(&ac), unsafe.Pointer(&bc))
-	*c = *(*gfP)(unsafe.Pointer(&ac))
+	if c == b {
+		t := *a
+		ziren.Bn254FpAdd(unsafe.Pointer(&t), unsafe.Pointer(b))
+		*c = t
+		return
+	}
+	*c = *a
+	ziren.Bn254FpAdd(unsafe.Pointer(c), unsafe.Pointer(b))
 }
 
 func gfpSub(c, a, b *gfP) {
-	var ac, bc [8]uint32
-	*(*[4]uint64)(unsafe.Pointer(&ac)) = *a
-	*(*[4]uint64)(unsafe.Pointer(&bc)) = *b
-	zkvm_runtime.SyscallBn254FpSub(unsafe.Pointer(&ac), unsafe.Pointer(&bc))
-	*c = *(*gfP)(unsafe.Pointer(&ac))
+	if c == b {
+		t := *a
+		ziren.Bn254FpSub(unsafe.Pointer(&t), unsafe.Pointer(b))
+		*c = t
+		return
+	}
+	*c = *a
+	ziren.Bn254FpSub(unsafe.Pointer(c), unsafe.Pointer(b))
 }
 
 // BN254 field prime p in [8]uint32 LE format for SyscallUint256Mul.
@@ -94,13 +103,6 @@ var bn254PMin2_u32 = func() [8]uint32 {
 	return out
 }()
 
-// R² mod p in [8]uint32 LE format (for Montgomery encode).
-var r2_u32 = func() [8]uint32 {
-	var out [8]uint32
-	*(*[4]uint64)(unsafe.Pointer(&out)) = *r2
-	return out
-}()
-
 // gfpInvertZiren computes e = f^{-1} in the field using Fermat's little theorem:
 // f^{-1} = f^{p-2} mod p. Uses SyscallUint256Mul for fast modular exponentiation.
 // Input f is in Montgomery form (f*R mod p). Output is also in Montgomery form.
@@ -112,7 +114,7 @@ func gfpInvertZiren(e, f *gfP) {
 	*(*[4]uint64)(unsafe.Pointer(&plain)) = *f
 	var rInvArr [8]uint32
 	*(*[4]uint64)(unsafe.Pointer(&rInvArr)) = rN1Plain
-	zkvm_runtime.SyscallBn254FpMul(unsafe.Pointer(&plain), unsafe.Pointer(&rInvArr))
+	ziren.Bn254FpMul(unsafe.Pointer(&plain), unsafe.Pointer(&rInvArr))
 
 	// Step 2: Square-and-multiply
 	result := [8]uint32{1, 0, 0, 0, 0, 0, 0, 0}
@@ -126,37 +128,30 @@ func gfpInvertZiren(e, f *gfP) {
 		bitIdx := uint(i % 32)
 		if (exp[wordIdx]>>bitIdx)&1 == 1 {
 			copy(resultYmod[0:8], base[:])
-			zkvm_runtime.SyscallUint256Mul(unsafe.Pointer(&result), unsafe.Pointer(&resultYmod))
+			ziren.Uint256Mul(unsafe.Pointer(&result), unsafe.Pointer(&resultYmod))
 		}
 		copy(baseYmod[0:8], base[:])
-		zkvm_runtime.SyscallUint256Mul(unsafe.Pointer(&base), unsafe.Pointer(&baseYmod))
+		ziren.Uint256Mul(unsafe.Pointer(&base), unsafe.Pointer(&baseYmod))
 	}
 
-	// Step 3: Montgomery encode
-	zkvm_runtime.SyscallBn254FpMul(unsafe.Pointer(&result), unsafe.Pointer(&r2_u32))
-	*e = *(*gfP)(unsafe.Pointer(&result))
+	// Step 3: Montgomery encode. The syscall is a plain modular multiply, so
+	// encode with the Montgomery gfpMul: result * R^2 * R^{-1} = result * R.
+	gfpMul(e, (*gfP)(unsafe.Pointer(&result)), r2)
 }
 
-
+// gfpMul sets c = a*b*R^{-1}, the Montgomery product, as two plain modular
+// multiplications: by b, then by R^{-1}.
 func gfpMul(c, a, b *gfP) {
-	// Montgomery multiplication: c = a * b * R^{-1} mod p
-	// Decomposed as:
-	//   temp = a * b mod p          (BN254_FP_MUL syscall)
-	//   c    = temp * R^{-1} mod p  (BN254_FP_MUL syscall)
-
-	var ac, bc [8]uint32
-	*(*[4]uint64)(unsafe.Pointer(&ac)) = *a
-	*(*[4]uint64)(unsafe.Pointer(&bc)) = *b
-
-	// Step 1: ac = a * b mod p
-	zkvm_runtime.SyscallBn254FpMul(unsafe.Pointer(&ac), unsafe.Pointer(&bc))
-
-	// Step 2: ac = ac * R^{-1} mod p
-	var rInv [8]uint32
-	*(*[4]uint64)(unsafe.Pointer(&rInv)) = rN1Plain
-	zkvm_runtime.SyscallBn254FpMul(unsafe.Pointer(&ac), unsafe.Pointer(&rInv))
-
-	*c = *(*gfP)(unsafe.Pointer(&ac))
+	if c == b {
+		t := *a
+		ziren.Bn254FpMul(unsafe.Pointer(&t), unsafe.Pointer(b))
+		ziren.Bn254FpMul(unsafe.Pointer(&t), unsafe.Pointer(&rN1Plain))
+		*c = t
+		return
+	}
+	*c = *a
+	ziren.Bn254FpMul(unsafe.Pointer(c), unsafe.Pointer(b))
+	ziren.Bn254FpMul(unsafe.Pointer(c), unsafe.Pointer(&rN1Plain))
 }
 
 // gfpInvert is the ziren-accelerated field inversion using SyscallUint256Mul.

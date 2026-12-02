@@ -8,7 +8,7 @@ import (
 	"os"
 	"unsafe"
 
-	"github.com/ProjectZKM/Ziren/crates/go-runtime/zkvm_runtime"
+	"github.com/ethereum/go-ethereum/internal/ziren"
 )
 
 // p_u32 is BN254 prime P in [8]uint32 LE for SyscallUint256Mul modulus.
@@ -35,9 +35,34 @@ func encodeBigIntToU32LE(v *big.Int, out *[8]uint32) {
 	}
 }
 
-// bigIntToU32LE canonicalizes BN254 inputs to [0, P) before limb encoding.
+// bigIntToU32LE encodes v as its canonical representative in [0, P).
+// Negative or wider-than-256-bit inputs take big.Int Mod; inputs in
+// [P, 2^256) are reduced with one SyscallUint256Mul, which is far cheaper
+// than software division on MIPS.
 func bigIntToU32LE(v *big.Int, out *[8]uint32) {
-	encodeBigIntToU32LE(canonicalizeBN254Element(v), out)
+	if v.Sign() < 0 || v.BitLen() > 256 {
+		v = new(big.Int).Mod(v, P)
+	}
+	encodeBigIntToU32LE(v, out)
+	reduceBelowP(out)
+}
+
+// reduceBelowP replaces x with x mod P when x >= P, as x * 1 mod P through
+// SyscallUint256Mul.  The multiplier 1 is below P, so the precompile can
+// prove the call for every x below 2^256.
+func reduceBelowP(x *[8]uint32) {
+	for i := 7; i >= 0; i-- {
+		if x[i] != p_u32[i] {
+			if x[i] < p_u32[i] {
+				return
+			}
+			break
+		}
+	}
+	var ymod [16]uint32
+	ymod[0] = 1
+	copy(ymod[8:16], p_u32[:])
+	ziren.Uint256Mul(unsafe.Pointer(&x[0]), unsafe.Pointer(&ymod[0]))
 }
 
 func u32LEtoBigInt(v *[8]uint32) *big.Int {
@@ -54,14 +79,6 @@ func u32LEtoBigInt(v *[8]uint32) *big.Int {
 	return new(big.Int).SetBytes(buf[:])
 }
 
-// canonicalizeBN254Element returns the canonical field representative in [0, P).
-func canonicalizeBN254Element(v *big.Int) *big.Int {
-	if v.Sign() >= 0 && v.Cmp(P) < 0 {
-		return v
-	}
-	return new(big.Int).Mod(v, P)
-}
-
 // --- Field operations using BN254 Fp syscalls ---
 
 // fieldMul computes (a * b) mod P using SyscallUint256Mul.
@@ -74,7 +91,7 @@ func fieldMul(a, b *big.Int) *big.Int {
 	copy(ymod[0:8], bU[:])
 	copy(ymod[8:16], p_u32[:])
 
-	zkvm_runtime.SyscallUint256Mul(unsafe.Pointer(&aU[0]), unsafe.Pointer(&ymod[0]))
+	ziren.Uint256Mul(unsafe.Pointer(&aU[0]), unsafe.Pointer(&ymod[0]))
 	return u32LEtoBigInt(&aU)
 }
 
@@ -83,7 +100,7 @@ func fieldAdd(a, b *big.Int) *big.Int {
 	var aU, bU [8]uint32
 	bigIntToU32LE(a, &aU)
 	bigIntToU32LE(b, &bU)
-	zkvm_runtime.SyscallBn254FpAdd(unsafe.Pointer(&aU), unsafe.Pointer(&bU))
+	ziren.Bn254FpAdd(unsafe.Pointer(&aU), unsafe.Pointer(&bU))
 	return u32LEtoBigInt(&aU)
 }
 
@@ -92,7 +109,7 @@ func fieldSub(a, b *big.Int) *big.Int {
 	var aU, bU [8]uint32
 	bigIntToU32LE(a, &aU)
 	bigIntToU32LE(b, &bU)
-	zkvm_runtime.SyscallBn254FpSub(unsafe.Pointer(&aU), unsafe.Pointer(&bU))
+	ziren.Bn254FpSub(unsafe.Pointer(&aU), unsafe.Pointer(&bU))
 	return u32LEtoBigInt(&aU)
 }
 
@@ -116,10 +133,10 @@ func fieldModInverse(a *big.Int) *big.Int {
 		bitIdx := uint(i % 32)
 		if (pMinus2[wordIdx]>>bitIdx)&1 == 1 {
 			copy(resultYmod[0:8], base[:])
-			zkvm_runtime.SyscallUint256Mul(unsafe.Pointer(&result), unsafe.Pointer(&resultYmod))
+			ziren.Uint256Mul(unsafe.Pointer(&result), unsafe.Pointer(&resultYmod))
 		}
 		copy(baseYmod[0:8], base[:])
-		zkvm_runtime.SyscallUint256Mul(unsafe.Pointer(&base), unsafe.Pointer(&baseYmod))
+		ziren.Uint256Mul(unsafe.Pointer(&base), unsafe.Pointer(&baseYmod))
 	}
 
 	return u32LEtoBigInt(&result)
@@ -132,7 +149,7 @@ func fieldReduce(v *big.Int) *big.Int {
 	var aU [8]uint32
 	bigIntToU32LE(v, &aU)
 	var zero [8]uint32
-	zkvm_runtime.SyscallBn254FpAdd(unsafe.Pointer(&aU), unsafe.Pointer(&zero))
+	ziren.Bn254FpAdd(unsafe.Pointer(&aU), unsafe.Pointer(&zero))
 	return u32LEtoBigInt(&aU)
 }
 

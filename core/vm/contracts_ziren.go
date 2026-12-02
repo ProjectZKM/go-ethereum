@@ -3,6 +3,7 @@
 package vm
 
 import (
+	"crypto/elliptic"
 	"encoding/binary"
 	"errors"
 	"math/big"
@@ -10,7 +11,7 @@ import (
 
 	"github.com/ProjectZKM/Ziren/crates/go-runtime/zkvm_runtime"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/internal/ziren"
 )
 
 // ---------------------------------------------------------------------------
@@ -46,37 +47,68 @@ func bn254IsInfinity(p *zkvm_runtime.Bn254G1Point) bool {
 	return true
 }
 
-// runBn256AddZiren replaces runBn256Add using zkVM BN254_ADD syscall.
-func runBn256AddZiren(input []byte) ([]byte, error) {
-	p := bn254PointFromEVM(getData(input, 0, 64))
-	q := bn254PointFromEVM(getData(input, 64, 64))
+// bn254Add sets p = p + q for valid points, (0, 0) being the identity. The
+// precompile proves neither P + P nor P + (-P), so equal x-coordinates take
+// the double or give the identity.
+func bn254Add(p, q *zkvm_runtime.Bn254G1Point) {
+	switch {
+	case bn254IsInfinity(q):
+	case bn254IsInfinity(p):
+		*p = *q
+	case [8]uint32(p[0:8]) != [8]uint32(q[0:8]):
+		ziren.Bn254Add(unsafe.Pointer(p), unsafe.Pointer(q))
+	case [8]uint32(p[8:16]) == [8]uint32(q[8:16]):
+		ziren.Bn254Double(unsafe.Pointer(p)) // y != 0: G1 has odd order
+	default:
+		*p = zkvm_runtime.Bn254G1Point{}
+	}
+}
 
-	if bn254IsInfinity(&p) {
-		return bn254PointToEVM(&q), nil
+// bn254ScalarMul returns k * p for a valid point p. The scalar is reduced
+// modulo the group order first; most significant bit first, the running
+// multiple m*p then never equals -p (m + 1 < r), so bn254Add covers every
+// collision.
+func bn254ScalarMul(p *zkvm_runtime.Bn254G1Point, k *big.Int) zkvm_runtime.Bn254G1Point {
+	var acc zkvm_runtime.Bn254G1Point
+	if bn254IsInfinity(p) {
+		return acc
 	}
-	if bn254IsInfinity(&q) {
-		return bn254PointToEVM(&p), nil
+	k = new(big.Int).Mod(k, bn254OrderR)
+	for i := k.BitLen() - 1; i >= 0; i-- {
+		if !bn254IsInfinity(&acc) {
+			ziren.Bn254Double(unsafe.Pointer(&acc))
+		}
+		if k.Bit(i) == 1 {
+			bn254Add(&acc, p)
+		}
 	}
-	if p == q {
-		zkvm_runtime.Bn254G1Double(&p)
-	} else {
-		zkvm_runtime.Bn254G1Add(&p, &q)
+	return acc
+}
+
+// runBn256AddZiren replaces runBn256Add using the zkVM BN254 precompiles.
+func runBn256AddZiren(input []byte) ([]byte, error) {
+	in := getData(input, 0, 128)
+	if err := checkBN254G1(in[:64]); err != nil {
+		return nil, err
 	}
+	if err := checkBN254G1(in[64:]); err != nil {
+		return nil, err
+	}
+	p := bn254PointFromEVM(in[:64])
+	q := bn254PointFromEVM(in[64:])
+	bn254Add(&p, &q)
 	return bn254PointToEVM(&p), nil
 }
 
-// runBn256ScalarMulZiren replaces runBn256ScalarMul using zkVM BN254_ADD/DOUBLE.
+// runBn256ScalarMulZiren replaces runBn256ScalarMul using the zkVM BN254
+// precompiles.
 func runBn256ScalarMulZiren(input []byte) ([]byte, error) {
-	p := bn254PointFromEVM(getData(input, 0, 64))
-	scalar := getData(input, 64, 32)
-
-	// Check scalar == 0
-	scalarBig := new(big.Int).SetBytes(scalar)
-	if scalarBig.Sign() == 0 || bn254IsInfinity(&p) {
-		return make([]byte, 64), nil
+	in := getData(input, 0, 96)
+	if err := checkBN254G1(in[:64]); err != nil {
+		return nil, err
 	}
-
-	result := zkvm_runtime.Bn254G1ScalarMul(&p, scalar)
+	p := bn254PointFromEVM(in[:64])
+	result := bn254ScalarMul(&p, new(big.Int).SetBytes(in[64:96]))
 	return bn254PointToEVM(&result), nil
 }
 
@@ -85,58 +117,40 @@ func runBn256ScalarMulZiren(input []byte) ([]byte, error) {
 // and we override their Run methods via build tags.
 
 func init() {
-	zirenSha256 := &zirenSha256Precompile{}
-	zirenBn256Add := &zirenBn256AddPrecompile{}
-	zirenBn256ScalarMul := &zirenBn256ScalarMulPrecompile{}
-	zirenBls12381G1Add := &zirenBls12381G1AddPrecompile{}
-	zirenBls12381G1MultiExp := &zirenBls12381G1MultiExpPrecompile{}
-	zirenP256Verify := &zirenP256VerifyPrecompile{}
-
-	overrides := map[common.Address]PrecompiledContract{
-		common.BytesToAddress([]byte{0x2}):       zirenSha256,
-		common.BytesToAddress([]byte{0x6}):       zirenBn256Add,
-		common.BytesToAddress([]byte{0x7}):       zirenBn256ScalarMul,
-		common.BytesToAddress([]byte{0x0a}): &zirenKZGPointEvalPrecompile{}, // BLS12-381 pairing too slow even with Fp/Fp2 syscalls; needs dedicated pairing syscall
-		common.BytesToAddress([]byte{0x0b}):      zirenBls12381G1Add,
-		common.BytesToAddress([]byte{0x0c}):      zirenBls12381G1MultiExp,
-		common.BytesToAddress([]byte{0x1, 0x00}): zirenP256Verify,
+	runs := map[common.Address]runOverride{
+		common.BytesToAddress([]byte{0x2}): func(PrecompiledContract) func([]byte) ([]byte, error) {
+			return (&zirenSha256Precompile{}).Run
+		},
+		common.BytesToAddress([]byte{0x5}): func(orig PrecompiledContract) func([]byte) ([]byte, error) {
+			return (&zirenModExpPrecompile{fallback: orig}).Run
+		},
+		common.BytesToAddress([]byte{0x6}): func(PrecompiledContract) func([]byte) ([]byte, error) {
+			return (&zirenBn256AddPrecompile{}).Run
+		},
+		common.BytesToAddress([]byte{0x7}): func(PrecompiledContract) func([]byte) ([]byte, error) {
+			return (&zirenBn256ScalarMulPrecompile{}).Run
+		},
+		common.BytesToAddress([]byte{0x0a}): func(PrecompiledContract) func([]byte) ([]byte, error) {
+			return (&zirenKZGPointEvalPrecompile{}).Run
+		},
+		common.BytesToAddress([]byte{0x0b}): func(PrecompiledContract) func([]byte) ([]byte, error) {
+			return (&zirenBls12381G1AddPrecompile{}).Run
+		},
+		common.BytesToAddress([]byte{0x0c}): func(PrecompiledContract) func([]byte) ([]byte, error) {
+			return (&zirenBls12381G1MultiExpPrecompile{}).Run
+		},
+		common.BytesToAddress([]byte{0x1, 0x00}): func(PrecompiledContract) func([]byte) ([]byte, error) {
+			return (&zirenP256VerifyPrecompile{}).Run
+		},
 	}
-
-	// Override MODEXP (0x05) — wrap each existing bigModExp with the ziren accelerator
-	modexpAddr := common.BytesToAddress([]byte{0x5})
-	for _, set := range []PrecompiledContracts{
+	overridePrecompiles([]PrecompiledContracts{
 		PrecompiledContractsByzantium,
 		PrecompiledContractsIstanbul,
 		PrecompiledContractsBerlin,
 		PrecompiledContractsCancun,
 		PrecompiledContractsPrague,
 		PrecompiledContractsOsaka,
-	} {
-		if set == nil {
-			continue
-		}
-		if orig, ok := set[modexpAddr]; ok {
-			set[modexpAddr] = &zirenModExpPrecompile{fallback: orig}
-		}
-	}
-
-	for _, set := range []PrecompiledContracts{
-		PrecompiledContractsByzantium,
-		PrecompiledContractsIstanbul,
-		PrecompiledContractsBerlin,
-		PrecompiledContractsCancun,
-		PrecompiledContractsPrague,
-		PrecompiledContractsOsaka,
-	} {
-		if set == nil {
-			continue
-		}
-		for addr, impl := range overrides {
-			if _, ok := set[addr]; ok {
-				set[addr] = impl
-			}
-		}
-	}
+	}, runs)
 }
 
 // ---------------------------------------------------------------------------
@@ -144,11 +158,6 @@ func init() {
 // ---------------------------------------------------------------------------
 
 type zirenSha256Precompile struct{}
-
-func (c *zirenSha256Precompile) Name() string { return "sha256-ziren" }
-func (c *zirenSha256Precompile) RequiredGas(input []byte) uint64 {
-	return uint64(60) + uint64(len(input)+31)/32*uint64(12)
-}
 
 func (c *zirenSha256Precompile) Run(input []byte) ([]byte, error) {
 	h := zkvm_runtime.Sha256(input)
@@ -161,11 +170,6 @@ func (c *zirenSha256Precompile) Run(input []byte) ([]byte, error) {
 
 type zirenBn256AddPrecompile struct{}
 
-func (c *zirenBn256AddPrecompile) Name() string { return "bn256Add-ziren" }
-func (c *zirenBn256AddPrecompile) RequiredGas(input []byte) uint64 {
-	return 150 // Istanbul gas cost
-}
-
 func (c *zirenBn256AddPrecompile) Run(input []byte) ([]byte, error) {
 	return runBn256AddZiren(input)
 }
@@ -176,11 +180,6 @@ func (c *zirenBn256AddPrecompile) Run(input []byte) ([]byte, error) {
 
 type zirenBn256ScalarMulPrecompile struct{}
 
-func (c *zirenBn256ScalarMulPrecompile) Name() string { return "bn256ScalarMul-ziren" }
-func (c *zirenBn256ScalarMulPrecompile) RequiredGas(input []byte) uint64 {
-	return 6000 // Istanbul gas cost
-}
-
 func (c *zirenBn256ScalarMulPrecompile) Run(input []byte) ([]byte, error) {
 	return runBn256ScalarMulZiren(input)
 }
@@ -189,6 +188,9 @@ func (c *zirenBn256ScalarMulPrecompile) Run(input []byte) ([]byte, error) {
 // BLS12-381 G1 Add Precompile Replacement (0x0b)
 // ---------------------------------------------------------------------------
 
+// bls12381PointFromEVM decodes an EIP-2537 G1 point, rejecting what the
+// upstream decoder rejects: non-zero padding, coordinates not below p and
+// points off the curve. It does not check the subgroup.
 func bls12381PointFromEVM(data []byte) (zkvm_runtime.Bls12381G1Point, error) {
 	var p zkvm_runtime.Bls12381G1Point
 	if len(data) != 128 {
@@ -199,6 +201,9 @@ func bls12381PointFromEVM(data []byte) (zkvm_runtime.Bls12381G1Point, error) {
 		if data[i] != 0 || data[64+i] != 0 {
 			return p, errors.New("invalid bls12381 field element top bytes")
 		}
+	}
+	if err := checkBLS12381G1(data[16:64], data[80:128]); err != nil {
+		return p, err
 	}
 	// X: bytes[16:64] (48 bytes BE) -> limbs[0..12] LE
 	zkvm_runtime.BeToLeU32(data[16:64], p[0:12])
@@ -225,12 +230,42 @@ func bls12381IsInfinity(p *zkvm_runtime.Bls12381G1Point) bool {
 	return true
 }
 
-type zirenBls12381G1AddPrecompile struct{}
-
-func (c *zirenBls12381G1AddPrecompile) Name() string { return "bls12381G1Add-ziren" }
-func (c *zirenBls12381G1AddPrecompile) RequiredGas(input []byte) uint64 {
-	return 500
+// bls12381Add sets p = p + q for points on the curve, (0, 0) being the
+// identity; equal x-coordinates take the double or give the identity, which
+// the add precompile does not prove.
+func bls12381Add(p, q *zkvm_runtime.Bls12381G1Point) {
+	switch {
+	case bls12381IsInfinity(q):
+	case bls12381IsInfinity(p):
+		*p = *q
+	case [12]uint32(p[0:12]) != [12]uint32(q[0:12]):
+		ziren.Bls12381Add(unsafe.Pointer(p), unsafe.Pointer(q))
+	case [12]uint32(p[12:24]) == [12]uint32(q[12:24]):
+		ziren.Bls12381Double(unsafe.Pointer(p)) // y != 0: the curve has odd order
+	default:
+		*p = zkvm_runtime.Bls12381G1Point{}
+	}
 }
+
+// bls12381ScalarMul returns k * p for a point p on the curve, most
+// significant bit first, every addition through bls12381Add.
+func bls12381ScalarMul(p *zkvm_runtime.Bls12381G1Point, k *big.Int) zkvm_runtime.Bls12381G1Point {
+	var acc zkvm_runtime.Bls12381G1Point
+	if bls12381IsInfinity(p) {
+		return acc
+	}
+	for i := k.BitLen() - 1; i >= 0; i-- {
+		if !bls12381IsInfinity(&acc) {
+			ziren.Bls12381Double(unsafe.Pointer(&acc))
+		}
+		if k.Bit(i) == 1 {
+			bls12381Add(&acc, p)
+		}
+	}
+	return acc
+}
+
+type zirenBls12381G1AddPrecompile struct{}
 
 func (c *zirenBls12381G1AddPrecompile) Run(input []byte) ([]byte, error) {
 	if len(input) != 256 {
@@ -244,18 +279,7 @@ func (c *zirenBls12381G1AddPrecompile) Run(input []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	if bls12381IsInfinity(&p) {
-		return bls12381PointToEVM(&q), nil
-	}
-	if bls12381IsInfinity(&q) {
-		return bls12381PointToEVM(&p), nil
-	}
-	if p == q {
-		zkvm_runtime.Bls12381G1Double(&p)
-	} else {
-		zkvm_runtime.Bls12381G1Add(&p, &q)
-	}
+	bls12381Add(&p, &q)
 	return bls12381PointToEVM(&p), nil
 }
 
@@ -265,21 +289,11 @@ func (c *zirenBls12381G1AddPrecompile) Run(input []byte) ([]byte, error) {
 
 type zirenBls12381G1MultiExpPrecompile struct{}
 
-func (c *zirenBls12381G1MultiExpPrecompile) Name() string { return "bls12381G1MultiExp-ziren" }
-func (c *zirenBls12381G1MultiExpPrecompile) RequiredGas(input []byte) uint64 {
-	k := len(input) / 160
-	if k == 0 {
-		return 0
-	}
-	return uint64(k) * 12000
-}
-
 func (c *zirenBls12381G1MultiExpPrecompile) Run(input []byte) ([]byte, error) {
 	k := len(input) / 160
 	if len(input) == 0 || len(input)%160 != 0 {
 		return nil, errBLS12381InvalidInputLength
 	}
-
 	var result zkvm_runtime.Bls12381G1Point // identity
 	for i := 0; i < k; i++ {
 		off := 160 * i
@@ -287,17 +301,14 @@ func (c *zirenBls12381G1MultiExpPrecompile) Run(input []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		scalar := input[off+128 : off+160]
-		term := zkvm_runtime.Bls12381G1ScalarMul(&p, scalar)
-		if !bls12381IsInfinity(&result) && !bls12381IsInfinity(&term) {
-			if result == term {
-				zkvm_runtime.Bls12381G1Double(&result)
-			} else {
-				zkvm_runtime.Bls12381G1Add(&result, &term)
-			}
-		} else if bls12381IsInfinity(&result) {
-			result = term
+		// EIP-2537 requires MSM points in the prime-order subgroup.
+		if check := bls12381ScalarMul(&p, bls12381OrderR); !bls12381IsInfinity(&check) {
+			return nil, errBLS12381G1PointSubgroup
 		}
+		// In the subgroup, k * p = (k mod r) * p.
+		scalar := new(big.Int).SetBytes(input[off+128 : off+160])
+		term := bls12381ScalarMul(&p, scalar.Mod(scalar, bls12381OrderR))
+		bls12381Add(&result, &term)
 	}
 	return bls12381PointToEVM(&result), nil
 }
@@ -371,18 +382,24 @@ func (p *p256Point) add(q *p256Point) {
 	if q.isIdentity() {
 		return
 	}
-	if *p == *q {
-		p.double()
+	// Equal x: q is p (double) or -p (the identity); the add precompile
+	// proves neither.
+	if [8]uint32(p[0:8]) == [8]uint32(q[0:8]) {
+		if [8]uint32(p[8:16]) == [8]uint32(q[8:16]) {
+			p.double()
+		} else {
+			*p = p256Point{}
+		}
 		return
 	}
-	zkvm_runtime.SyscallSecp256r1Add(unsafe.Pointer(p), unsafe.Pointer(q))
+	ziren.Secp256r1Add(unsafe.Pointer(p), unsafe.Pointer(q))
 }
 
 func (p *p256Point) double() {
 	if p.isIdentity() {
 		return
 	}
-	zkvm_runtime.SyscallSecp256r1Double(unsafe.Pointer(p), unsafe.Pointer(nil))
+	ziren.Secp256r1Double(unsafe.Pointer(p))
 }
 
 func p256ScalarMul(base *p256Point, scalar *big.Int) p256Point {
@@ -398,11 +415,6 @@ func p256ScalarMul(base *p256Point, scalar *big.Int) p256Point {
 }
 
 type zirenP256VerifyPrecompile struct{}
-
-func (c *zirenP256VerifyPrecompile) Name() string { return "p256Verify-ziren" }
-func (c *zirenP256VerifyPrecompile) RequiredGas(input []byte) uint64 {
-	return params.P256VerifyGas
-}
 
 func (c *zirenP256VerifyPrecompile) Run(input []byte) ([]byte, error) {
 	const p256VerifyInputLength = 160
@@ -424,8 +436,9 @@ func (c *zirenP256VerifyPrecompile) Run(input []byte) ([]byte, error) {
 	if s.Sign() <= 0 || s.Cmp(p256N) >= 0 {
 		return nil, nil
 	}
-	// Check point is on curve (y² = x³ - 3x + b mod P)
-	if x.Sign() < 0 || x.Cmp(p256P) >= 0 || y.Sign() < 0 || y.Cmp(p256P) >= 0 {
+	// The key must be on the curve (which also bounds x and y below P), as
+	// upstream's secp256r1.Verify requires.
+	if !elliptic.P256().IsOnCurve(x, y) {
 		return nil, nil
 	}
 
@@ -472,12 +485,6 @@ func (c *zirenP256VerifyPrecompile) Run(input []byte) ([]byte, error) {
 
 type zirenKZGPointEvalPrecompile struct{}
 
-func (b *zirenKZGPointEvalPrecompile) Name() string { return "KZG_POINT_EVALUATION-ziren" }
-
-func (b *zirenKZGPointEvalPrecompile) RequiredGas(input []byte) uint64 {
-	return params.BlobTxPointEvaluationPrecompileGas
-}
-
 func (b *zirenKZGPointEvalPrecompile) Run(input []byte) ([]byte, error) {
 	if len(input) != 192 {
 		return nil, errors.New("invalid input length")
@@ -506,12 +513,6 @@ func (b *zirenKZGPointEvalPrecompile) Run(input []byte) ([]byte, error) {
 
 type zirenModExpPrecompile struct {
 	fallback PrecompiledContract // original bigModExp with correct gas params
-}
-
-func (c *zirenModExpPrecompile) Name() string { return "MODEXP-ziren" }
-
-func (c *zirenModExpPrecompile) RequiredGas(input []byte) uint64 {
-	return c.fallback.RequiredGas(input)
 }
 
 func (c *zirenModExpPrecompile) Run(input []byte) ([]byte, error) {
@@ -609,6 +610,7 @@ func (c *zirenModExpPrecompile) Run(input []byte) ([]byte, error) {
 	// result = 1
 	result := [8]uint32{1, 0, 0, 0, 0, 0, 0, 0}
 	base := baseU
+	u32LEReduce(&base, &modU)
 
 	// Prepare ymod buffers: [0:8] = operand, [8:16] = modulus
 	var baseYmod, resultYmod [16]uint32
@@ -618,15 +620,40 @@ func (c *zirenModExpPrecompile) Run(input []byte) ([]byte, error) {
 	for i := 0; i < nBits; i++ {
 		if expBig.Bit(i) == 1 {
 			copy(resultYmod[0:8], base[:])
-			zkvm_runtime.SyscallUint256Mul(unsafe.Pointer(&result), unsafe.Pointer(&resultYmod))
+			ziren.Uint256Mul(unsafe.Pointer(&result), unsafe.Pointer(&resultYmod))
 		}
 		copy(baseYmod[0:8], base[:])
-		zkvm_runtime.SyscallUint256Mul(unsafe.Pointer(&base), unsafe.Pointer(&baseYmod))
+		ziren.Uint256Mul(unsafe.Pointer(&base), unsafe.Pointer(&baseYmod))
 	}
 
 	// Convert result back to big-endian bytes
 	out := u32LEtoBE(&result)
 	return common.LeftPadBytes(out, int(modLen)), nil
+}
+
+// u32LELess reports whether a < b for little-endian [8]uint32 limbs.
+func u32LELess(a, b *[8]uint32) bool {
+	for i := 7; i >= 0; i-- {
+		if a[i] != b[i] {
+			return a[i] < b[i]
+		}
+	}
+	return false
+}
+
+// u32LEReduce sets x to x mod m when x >= m (m != 0), with one multiplication
+// by 1. The precompile proves x * y mod m only when floor(x * y / m) < 2^256,
+// which holds whenever one operand is below m; x * 1 always does. The MODEXP
+// base comes in raw, so it is reduced once and every later product of the
+// square-and-multiply loop has an operand below m.
+func u32LEReduce(x, m *[8]uint32) {
+	if u32LELess(x, m) {
+		return
+	}
+	var oneMod [16]uint32
+	oneMod[0] = 1
+	copy(oneMod[8:16], m[:])
+	ziren.Uint256Mul(unsafe.Pointer(x), unsafe.Pointer(&oneMod))
 }
 
 // beToU32LE converts big-endian bytes (up to 32) to [8]uint32 little-endian limbs.

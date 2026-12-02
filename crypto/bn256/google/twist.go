@@ -80,6 +80,8 @@ func (c *twistPoint) IsOnCurve() bool {
 	if yy.x.Sign() != 0 || yy.y.Sign() != 0 {
 		return false
 	}
+	// Subgroup check: multiply the point by the group order and
+	// verify that it becomes the point at infinity.
 	cneg := newTwistPoint(pool)
 	cneg.Mul(c, Order, pool)
 	return cneg.z.IsZero()
@@ -210,8 +212,7 @@ func (c *twistPoint) Mul(a *twistPoint, scalar *big.Int, pool *bnPool) *twistPoi
 	sum.SetInfinity()
 	t := newTwistPoint(pool)
 
-	bits := scalar.BitLen()
-	for i := bits; i >= 0; i-- {
+	for i := scalar.BitLen(); i >= 0; i-- {
 		t.Double(sum, pool)
 		if scalar.Bit(i) != 0 {
 			sum.Add(t, a, pool)

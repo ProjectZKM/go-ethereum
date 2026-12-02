@@ -308,6 +308,7 @@ func miller(q *twistPoint, p *curvePoint, pool *bnPool) *gfP12 {
 func finalExponentiation(in *gfP12, pool *bnPool) *gfP12 {
 	t1 := newGFp12(pool)
 
+	// This is the p^6-Frobenius
 	t1.x.Negative(in.x)
 	t1.y.Set(in.y)
 

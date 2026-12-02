@@ -35,6 +35,22 @@ func TestGFp2Invert(t *testing.T) {
 	}
 }
 
+// TestGFp2InvertZero inverts zero and multiples of P, which have no inverse;
+// the result is zero, as with math/big's ModInverse leaving its receiver to
+// be multiplied by zero.
+func TestGFp2InvertZero(t *testing.T) {
+	pool := new(bnPool)
+	for _, v := range []*big.Int{new(big.Int), new(big.Int).Set(P), new(big.Int).Lsh(P, 1)} {
+		a := newGFp2(pool)
+		a.x.Set(v)
+		a.y.Set(v)
+		inv := newGFp2(pool).Invert(a, pool)
+		if !isZero(inv.x) || !isZero(inv.y) {
+			t.Errorf("inverse of %v: got (%s, %s), want zero", v, inv.x, inv.y)
+		}
+	}
+}
+
 func isZero(n *big.Int) bool {
 	return new(big.Int).Mod(n, P).Int64() == 0
 }
