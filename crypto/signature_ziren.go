@@ -317,7 +317,10 @@ func ecrecoverMultiMul(R *affinePoint, u1, u2 *big.Int) affinePoint {
 	return p1
 }
 
-// decompress decompresses a 33-byte compressed public key using the zkVM precompile.
+// decompress decompresses a 33-byte compressed public key. The y-coordinate
+// is a square root of x^3 + 7 computed and checked on the multiplication
+// precompile, which also rejects an x off the curve; the DECOMPRESS
+// precompile would abort the execution on such an x instead.
 func decompress(pubkey []byte) (*big.Int, *big.Int, error) {
 	if len(pubkey) != 33 {
 		return nil, nil, errors.New("invalid compressed public key length")
@@ -326,29 +329,11 @@ func decompress(pubkey []byte) (*big.Int, *big.Int, error) {
 	if prefix != 0x02 && prefix != 0x03 {
 		return nil, nil, errors.New("invalid compressed public key prefix")
 	}
-	isOdd := uint32(prefix & 1)
-	// The precompile fails the whole execution on an x that is not on the
-	// curve, so reject such keys here, as the other backends do.
-	if !secp256k1HasX(new(big.Int).SetBytes(pubkey[1:33])) {
+	x := new(big.Int).SetBytes(pubkey[1:33])
+	y, ok := secp256k1DecompressY(x, prefix == 0x03)
+	if !ok {
 		return nil, nil, errors.New("invalid public key: x is not on the curve")
 	}
-
-	// The executor expects memory layout: [Y (output)][X (input)]
-	// Both as [8]uint32 in little-endian limb order.
-	// ptr+0:  Y output (8 x uint32 LE) — written by syscall
-	// ptr+32: X input  (8 x uint32 LE) — read by syscall
-	var pt affinePoint // [16]uint32: pt[0..8]=Y, pt[8..16]=X
-
-	// Convert X from big-endian bytes to LE uint32 limbs, place in pt[8..16]
-	xBig := new(big.Int).SetBytes(pubkey[1:33])
-	xLE := bigToLE8(xBig)
-	copy(pt[8:16], xLE[:])
-
-	ziren.Secp256k1Decompress(unsafe.Pointer(&pt[0]), isOdd)
-
-	// After syscall: pt[0..8] = Y in LE uint32, pt[8..16] = X in LE uint32
-	y := le8ToBig([8]uint32(pt[0:8]))
-	x := le8ToBig([8]uint32(pt[8:16]))
 	return x, y, nil
 }
 

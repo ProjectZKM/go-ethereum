@@ -19,7 +19,6 @@ package crypto
 import (
 	"errors"
 	"math/big"
-	"math/bits"
 )
 
 // Input checks for the secp256k1 code under ziren. The zkVM's curve
@@ -42,14 +41,22 @@ func secp256k1CurveRHS(x *big.Int) *big.Int {
 	return rhs.Mod(rhs, secp256k1FieldP)
 }
 
-// secp256k1HasX reports whether some curve point has the x-coordinate x:
-// x < P and x^3 + 7 is a square mod P (it is never zero: the curve has no
-// point of order two).
-func secp256k1HasX(x *big.Int) bool {
+// secp256k1DecompressY returns the y-coordinate of the curve point with
+// x-coordinate x and y's parity odd, and false when there is none: x is not
+// below P or x^3 + 7 is not a square mod P.
+func secp256k1DecompressY(x *big.Int, odd bool) (*big.Int, bool) {
 	if x.Sign() < 0 || x.Cmp(secp256k1FieldP) >= 0 {
-		return false
+		return nil, false
 	}
-	return jacobi256(words256(secp256k1CurveRHS(x)), secp256k1FieldPWords) == 1
+	y, ok := secp256k1Sqrt(secp256k1CurveRHSWords(words256(x)))
+	if !ok {
+		return nil, false
+	}
+	if (y[0]&1 == 1) != odd {
+		// y != 0: x^3 + 7 = 0 has no solution, the curve has odd order
+		y = secp256k1Negate(y)
+	}
+	return fromWords256(y), true
 }
 
 // secp256k1IsOnCurve reports whether (x, y) is a curve point with both
@@ -92,56 +99,105 @@ func words256(x *big.Int) (w [8]uint32) {
 	return w
 }
 
-// jacobi256 returns the Jacobi symbol (a/n) for an odd n and any a, by the
-// binary algorithm on fixed words. It does the work of big.Jacobi without
-// divisions, which are slow 64-bit library calls on a 32-bit zkVM.
-func jacobi256(a, n [8]uint32) int {
-	t := 1
-	for a != ([8]uint32{}) {
-		i := 0
-		for a[i] == 0 {
-			i++
-		}
-		z := bits.TrailingZeros32(a[i])
-		shiftRight256(&a, 32*i+z)
-		if z&1 == 1 {
-			if r := n[0] & 7; r == 3 || r == 5 {
-				t = -t
-			}
-		}
-		if less256(&a, &n) {
-			a, n = n, a
-			if a[0]&3 == 3 && n[0]&3 == 3 {
-				t = -t
-			}
-		}
-		var borrow uint32
-		for k := range a {
-			a[k], borrow = bits.Sub32(a[k], n[k], borrow)
-		}
+// fromWords256 returns the value of eight little-endian 32-bit words.
+func fromWords256(w [8]uint32) *big.Int {
+	var b [32]byte
+	for i, v := range w {
+		j := 28 - 4*i
+		b[j], b[j+1], b[j+2], b[j+3] = byte(v>>24), byte(v>>16), byte(v>>8), byte(v)
 	}
-	if n == ([8]uint32{1}) {
-		return t
-	}
-	return 0
+	return new(big.Int).SetBytes(b[:])
 }
 
-func shiftRight256(a *[8]uint32, s int) {
-	w, b := s/32, uint(s%32)
-	for k := 0; k < 8; k++ {
-		var lo, hi uint32
-		if k+w < 8 {
-			lo = a[k+w]
-		}
-		if k+w+1 < 8 {
-			hi = a[k+w+1]
-		}
-		if b == 0 {
-			a[k] = lo
-		} else {
-			a[k] = lo>>b | hi<<(32-b)
+// secp256k1FieldSqr squares z n times mod P.
+func secp256k1FieldSqr(z *[8]uint32, n int) {
+	for i := 0; i < n; i++ {
+		y := *z
+		secp256k1FieldMul(z, &y)
+	}
+}
+
+// secp256k1CurveRHSWords returns x^3 + 7 mod P for x < P.
+func secp256k1CurveRHSWords(x [8]uint32) [8]uint32 {
+	r := x
+	secp256k1FieldMul(&r, &x)
+	secp256k1FieldMul(&r, &x)
+	var carry uint64 = 7
+	for i := range r {
+		carry += uint64(r[i])
+		r[i] = uint32(carry)
+		carry >>= 32
+	}
+	// r < P + 7 < 2^256, so one subtraction of P reduces it.
+	if !less256(&r, &secp256k1FieldPWords) {
+		var borrow uint64
+		for i := range r {
+			d := uint64(r[i]) - uint64(secp256k1FieldPWords[i]) - borrow
+			r[i] = uint32(d)
+			borrow = d >> 63
 		}
 	}
+	return r
+}
+
+// secp256k1Sqrt returns a^((P+1)/4) mod P for a < P and whether it is a
+// square root of a, which holds exactly when a is a square (P = 3 mod 4).
+// The power uses libsecp256k1's addition chain: 253 squarings and 13
+// multiplications.
+func secp256k1Sqrt(a [8]uint32) ([8]uint32, bool) {
+	x2 := a
+	secp256k1FieldSqr(&x2, 1)
+	secp256k1FieldMul(&x2, &a)
+	x3 := x2
+	secp256k1FieldSqr(&x3, 1)
+	secp256k1FieldMul(&x3, &a)
+	x6 := x3
+	secp256k1FieldSqr(&x6, 3)
+	secp256k1FieldMul(&x6, &x3)
+	x9 := x6
+	secp256k1FieldSqr(&x9, 3)
+	secp256k1FieldMul(&x9, &x3)
+	x11 := x9
+	secp256k1FieldSqr(&x11, 2)
+	secp256k1FieldMul(&x11, &x2)
+	x22 := x11
+	secp256k1FieldSqr(&x22, 11)
+	secp256k1FieldMul(&x22, &x11)
+	x44 := x22
+	secp256k1FieldSqr(&x44, 22)
+	secp256k1FieldMul(&x44, &x22)
+	x88 := x44
+	secp256k1FieldSqr(&x88, 44)
+	secp256k1FieldMul(&x88, &x44)
+	x176 := x88
+	secp256k1FieldSqr(&x176, 88)
+	secp256k1FieldMul(&x176, &x88)
+	x220 := x176
+	secp256k1FieldSqr(&x220, 44)
+	secp256k1FieldMul(&x220, &x44)
+	x223 := x220
+	secp256k1FieldSqr(&x223, 3)
+	secp256k1FieldMul(&x223, &x3)
+	r := x223
+	secp256k1FieldSqr(&r, 23)
+	secp256k1FieldMul(&r, &x22)
+	secp256k1FieldSqr(&r, 6)
+	secp256k1FieldMul(&r, &x2)
+	secp256k1FieldSqr(&r, 2)
+	c := r
+	secp256k1FieldSqr(&c, 1)
+	return r, c == a
+}
+
+// secp256k1Negate returns P - y for 0 < y < P.
+func secp256k1Negate(y [8]uint32) (r [8]uint32) {
+	var borrow uint64
+	for i := range r {
+		d := uint64(secp256k1FieldPWords[i]) - uint64(y[i]) - borrow
+		r[i] = uint32(d)
+		borrow = d >> 63
+	}
+	return r
 }
 
 func less256(a, b *[8]uint32) bool {

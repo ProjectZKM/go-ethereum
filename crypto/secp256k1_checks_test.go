@@ -43,24 +43,35 @@ func checkTestValues(rng *rand.Rand, n int) []*big.Int {
 	return vals
 }
 
-// TestSecp256k1HasX compares secp256k1HasX with decred's compressed-key parser.
-func TestSecp256k1HasX(t *testing.T) {
+// TestSecp256k1DecompressY compares secp256k1DecompressY with decred's
+// compressed-key parser, for both parities.
+func TestSecp256k1DecompressY(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
 	accepted := 0
 	for _, x := range checkTestValues(rng, 2000) {
-		var key [33]byte
-		key[0] = 0x02
-		x.FillBytes(key[1:])
-		_, err := secp256k1.ParsePubKey(key[:])
-		if got, want := secp256k1HasX(x), err == nil; got != want {
-			t.Fatalf("x %x: secp256k1HasX %v, decred parses %v", x, got, want)
-		}
-		if err == nil {
+		for _, odd := range []bool{false, true} {
+			var key [33]byte
+			key[0] = 0x02
+			if odd {
+				key[0] = 0x03
+			}
+			x.FillBytes(key[1:])
+			pub, err := secp256k1.ParsePubKey(key[:])
+			y, ok := secp256k1DecompressY(x, odd)
+			if ok != (err == nil) {
+				t.Fatalf("x %x odd %v: decompressed %v, decred parses %v", x, odd, ok, err == nil)
+			}
+			if !ok {
+				continue
+			}
 			accepted++
+			if want := pub.Y(); y.Cmp(want) != 0 {
+				t.Fatalf("x %x odd %v: y %x, decred %x", x, odd, y, want)
+			}
 		}
 	}
-	if accepted < 900 || accepted > 1100 {
-		t.Fatalf("%d of 2007 x accepted, expected about half", accepted)
+	if accepted < 1800 || accepted > 2200 {
+		t.Fatalf("%d of 4014 keys accepted, expected about half", accepted)
 	}
 }
 
@@ -124,7 +135,10 @@ func TestSecp256k1RecoveryX(t *testing.T) {
 				// them as compressed-key variants.
 				_, _, err := decred_ecdsa.RecoverCompact(sig[:], hash[:])
 				x, _, rerr := secp256k1RecoveryX(r, recid)
-				got := rerr == nil && secp256k1HasX(x)
+				got := rerr == nil
+				if got {
+					_, got = secp256k1DecompressY(x, false)
+				}
 				if want := recid < 4 && err == nil; got != want {
 					t.Fatalf("r %x recid %d: checks pass %v, decred recovers %v (%v)", r, recid, got, want, err)
 				}
@@ -133,20 +147,26 @@ func TestSecp256k1RecoveryX(t *testing.T) {
 	}
 }
 
-// TestJacobi256 compares jacobi256 with big.Jacobi, for the field prime and
-// for random odd moduli of every size.
-func TestJacobi256(t *testing.T) {
+// TestSecp256k1Sqrt compares secp256k1Sqrt and secp256k1CurveRHSWords with
+// big.Int.
+func TestSecp256k1Sqrt(t *testing.T) {
 	rng := rand.New(rand.NewSource(3))
-	moduli := []*big.Int{big.NewInt(1), big.NewInt(3), secp256k1FieldP, secp256k1OrderN,
-		new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))}
-	for bitlen := 2; bitlen <= 256; bitlen += 7 {
-		n := new(big.Int).Rand(rng, new(big.Int).Lsh(big.NewInt(1), uint(bitlen)))
-		moduli = append(moduli, n.SetBit(n, 0, 1))
-	}
-	for _, n := range moduli {
-		for _, a := range checkTestValues(rng, 40) {
-			if got, want := jacobi256(words256(a), words256(n)), big.Jacobi(a, n); got != want {
-				t.Fatalf("(%x / %x): jacobi256 %d, big.Jacobi %d", a, n, got, want)
+	for _, a := range checkTestValues(rng, 200) {
+		if a.Cmp(secp256k1FieldP) >= 0 {
+			continue
+		}
+		if got, want := fromWords256(secp256k1CurveRHSWords(words256(a))), secp256k1CurveRHS(a); got.Cmp(want) != 0 {
+			t.Fatalf("%x^3+7: got %x, want %x", a, got, want)
+		}
+		r, ok := secp256k1Sqrt(words256(a))
+		want := new(big.Int).ModSqrt(a, secp256k1FieldP)
+		if ok != (want != nil) {
+			t.Fatalf("%x: square %v, big.ModSqrt %v", a, ok, want)
+		}
+		if ok {
+			rb := fromWords256(r)
+			if rb.Cmp(want) != 0 && new(big.Int).Sub(secp256k1FieldP, rb).Cmp(want) != 0 {
+				t.Fatalf("%x: root %x, big.ModSqrt %x", a, rb, want)
 			}
 		}
 	}
