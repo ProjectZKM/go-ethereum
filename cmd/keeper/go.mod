@@ -3,7 +3,7 @@ module github.com/ethereum/go-ethereum/cmd/keeper
 go 1.25.0
 
 require (
-	github.com/ProjectZKM/Ziren/crates/go-runtime/zkvm_runtime v0.0.0-20261007235522-4e3a59a321a1
+	github.com/ProjectZKM/Ziren/crates/go-runtime/zkvm_runtime v0.0.0-20261206082142-d991994cb289
 	github.com/ethereum/go-ethereum v0.0.0-00010101000000-000000000000
 )
 
