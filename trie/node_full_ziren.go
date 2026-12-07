@@ -19,6 +19,7 @@
 package trie
 
 import (
+	"errors"
 	"fmt"
 	"unsafe"
 
@@ -39,6 +40,26 @@ func boxHashNode(h *hashNode) node {
 	w := (*[2]unsafe.Pointer)(unsafe.Pointer(&n))
 	w[0], w[1] = hashNodeTab, unsafe.Pointer(h)
 	return n
+}
+
+// decodeNodeElems decodes a node from the content of its RLP list. A list of
+// two values is a short node and any other a full node, which decodeFull
+// rejects unless it holds 17 values; counting the values first, as
+// node_full.go does, walks every full node one more time.
+func decodeNodeElems(hash, elems []byte) (node, error) {
+	_, _, rest, err := rlp.Split(elems)
+	if err == nil {
+		_, _, rest, err = rlp.Split(rest)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("invalid node list: %v", err)
+	}
+	if len(rest) == 0 {
+		n, err := decodeShort(hash, elems)
+		return n, wrapError(err, "short")
+	}
+	n, err := decodeFull(hash, elems)
+	return n, wrapError(err, "full")
 }
 
 // decodeFull is the decodeFull of node_full.go with the hash children boxed
@@ -64,9 +85,12 @@ func decodeFull(hash, elems []byte) (*fullNode, error) {
 		}
 		n.Children[i], elems = cld, rest
 	}
-	val, _, err := rlp.SplitString(elems)
+	val, rest, err := rlp.SplitString(elems)
 	if err != nil {
 		return n, err
+	}
+	if len(rest) != 0 {
+		return n, errors.New("more than 17 list elements")
 	}
 	if len(val) > 0 {
 		n.Children[16] = valueNode(val)
