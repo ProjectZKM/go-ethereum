@@ -34,9 +34,12 @@ func (w *Witness) ToExtWitness() *ExtWitness {
 	}
 	slices.Reverse(ext.Headers)
 
-	ext.Codes = make([]hexutil.Bytes, 0, len(w.Codes))
+	ext.Codes = make([]hexutil.Bytes, 0, len(w.Codes)+len(w.codeList))
 	for code := range w.Codes {
 		ext.Codes = append(ext.Codes, []byte(code))
+	}
+	for _, code := range w.codeList {
+		ext.Codes = append(ext.Codes, code)
 	}
 	slices.SortFunc(ext.Codes, func(a, b hexutil.Bytes) int {
 		return bytes.Compare(a, b)
@@ -67,11 +70,7 @@ func (w *Witness) FromExtWitness(ext *ExtWitness) error {
 		return b.Number.Cmp(a.Number)
 	})
 
-	w.Codes = make(map[string]struct{}, len(ext.Codes))
-	for _, code := range ext.Codes {
-		w.Codes[string(code)] = struct{}{}
-	}
-	w.setDecodedState(ext.State)
+	w.setDecoded(ext.Codes, ext.State)
 	return nil
 }
 

@@ -498,7 +498,7 @@ func recoverPlain(sighash common.Hash, R, S, Vb *big.Int, homestead bool) (commo
 	copy(sig[64-len(s):64], s)
 	sig[64] = V
 	// recover the public key from the signature
-	pub, err := crypto.Ecrecover(sighash[:], sig)
+	pub, err := crypto.EcrecoverTransaction(sighash[:], sig)
 	if err != nil {
 		return common.Address{}, err
 	}

@@ -20,12 +20,18 @@ package stateless
 
 import "github.com/ethereum/go-ethereum/common/hexutil"
 
-// setDecodedState keeps decoded trie nodes as a list. Building the State set
-// copies every node into a string and hashes it in full for the map, which
-// on 32-bit MIPS costs about as much as the rest of decoding; the only reader
-// in a guest, MakeHashDB, keys each node by its hash anyway. State is left
-// empty but usable, and ToExtWitness and Copy carry the list.
-func (w *Witness) setDecodedState(nodes []hexutil.Bytes) {
+// setDecoded keeps decoded bytecodes and trie nodes as lists. Building the
+// Codes and State sets copies every blob into a string and hashes it in full
+// for the map, which on 32-bit MIPS costs about as much as the rest of
+// decoding; the only reader in a guest, MakeHashDB, keys each blob by its
+// hash anyway. Codes and State are left empty but usable, and ToExtWitness
+// and Copy carry the lists.
+func (w *Witness) setDecoded(codes, nodes []hexutil.Bytes) {
+	w.Codes = make(map[string]struct{})
+	w.codeList = make([][]byte, len(codes))
+	for i, code := range codes {
+		w.codeList[i] = code
+	}
 	w.State = make(map[string]struct{})
 	w.stateList = make([][]byte, len(nodes))
 	for i, node := range nodes {

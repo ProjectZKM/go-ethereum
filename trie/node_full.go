@@ -24,6 +24,23 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 )
 
+// decodeNodeElems decodes a node from the content of its RLP list.
+func decodeNodeElems(hash, elems []byte) (node, error) {
+	c, err := rlp.CountValues(elems)
+	switch {
+	case err != nil:
+		return nil, fmt.Errorf("invalid node list: %v", err)
+	case c == 2:
+		n, err := decodeShort(hash, elems)
+		return n, wrapError(err, "short")
+	case c == 17:
+		n, err := decodeFull(hash, elems)
+		return n, wrapError(err, "full")
+	default:
+		return nil, fmt.Errorf("invalid number of list elements: %v", c)
+	}
+}
+
 func decodeFull(hash, elems []byte) (*fullNode, error) {
 	n := &fullNode{flags: nodeFlag{hash: hash}}
 	for i := 0; i < 16; i++ {
