@@ -22,6 +22,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/ethdb/memorydb"
 )
 
 // MakeHashDB imports tries, codes and block hashes from a witness into a new
@@ -35,7 +36,8 @@ import (
 //
 // Acceleration structures built would need to explicitly validate the witness.
 func (w *Witness) MakeHashDB() ethdb.Database {
-	memdb := rawdb.NewMemoryDatabase()
+	size := len(w.Headers) + len(w.Codes) + len(w.codeList) + len(w.State) + len(w.stateList)
+	memdb := rawdb.NewDatabase(memorydb.NewWithCap(size))
 
 	// Inject all the "block hashes" (i.e. headers) into the ephemeral database
 	for _, header := range w.Headers {
@@ -51,6 +53,9 @@ func (w *Witness) MakeHashDB() ethdb.Database {
 	for node := range w.State {
 		blob := unsafe.Slice(unsafe.StringData(node), len(node))
 		rawdb.WriteLegacyTrieNode(memdb, crypto.Keccak256Hash(blob), blob)
+	}
+	for _, blob := range w.codeList {
+		rawdb.WriteCode(memdb, crypto.Keccak256Hash(blob), blob)
 	}
 	for _, blob := range w.stateList {
 		rawdb.WriteLegacyTrieNode(memdb, crypto.Keccak256Hash(blob), blob)

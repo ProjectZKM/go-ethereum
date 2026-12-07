@@ -42,8 +42,10 @@ type Witness struct {
 	Codes   map[string]struct{} // Set of bytecodes ran or accessed
 	State   map[string]struct{} // Set of MPT state trie nodes (account and storage together)
 
-	// stateList holds decoded trie nodes kept as a list rather than in State
-	// (see setDecodedState); duplicates are harmless, a node is keyed by hash.
+	// codeList and stateList hold decoded bytecodes and trie nodes kept as
+	// lists rather than in Codes and State (see setDecoded); duplicates are
+	// harmless, a blob is keyed by its hash.
+	codeList  [][]byte
 	stateList [][]byte
 
 	chain HeaderReader  // Chain reader to convert block hash ops to header proofs
@@ -136,6 +138,7 @@ func (w *Witness) Copy() *Witness {
 		State:   maps.Clone(w.State),
 		chain:   w.chain,
 
+		codeList:  slices.Clone(w.codeList),
 		stateList: slices.Clone(w.stateList),
 	}
 	if w.stats != nil {

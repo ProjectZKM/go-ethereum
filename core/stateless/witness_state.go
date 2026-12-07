@@ -20,8 +20,13 @@ package stateless
 
 import "github.com/ethereum/go-ethereum/common/hexutil"
 
-// setDecodedState stores decoded trie nodes in the State set.
-func (w *Witness) setDecodedState(nodes []hexutil.Bytes) {
+// setDecoded stores decoded bytecodes and trie nodes in the Codes and State
+// sets.
+func (w *Witness) setDecoded(codes, nodes []hexutil.Bytes) {
+	w.Codes = make(map[string]struct{}, len(codes))
+	for _, code := range codes {
+		w.Codes[string(code)] = struct{}{}
+	}
 	w.State = make(map[string]struct{}, len(nodes))
 	for _, node := range nodes {
 		w.State[string(node)] = struct{}{}
