@@ -337,28 +337,41 @@ func decompress(pubkey []byte) (*big.Int, *big.Int, error) {
 	return x, y, nil
 }
 
+// decompressOnCurve returns the y of the curve point with x-coordinate x and
+// y parity odd, with the DECOMPRESS precompile. The precompile aborts the
+// execution when x is not on the curve, so x must be known to be on it.
+func decompressOnCurve(x *big.Int, odd bool) *big.Int {
+	var pt [16]uint32
+	*(*[8]uint32)(pt[8:16]) = bigToLE8(x)
+	var isOdd uint32
+	if odd {
+		isOdd = 1
+	}
+	ziren.Secp256k1Decompress(unsafe.Pointer(&pt[0]), isOdd)
+	return le8ToBig([8]uint32(pt[0:8]))
+}
+
 // recoverPublicKey implements ECDSA public key recovery for secp256k1.
-// Given (r, s, v, hash), it recovers the public key.
-func recoverPublicKey(hash []byte, r, s *big.Int, v byte) (*big.Int, *big.Int, error) {
+// Given (r, s, v, hash), it recovers the public key. With onCurve, R is
+// decompressed by the DECOMPRESS precompile, which aborts the execution if
+// R's x is off the curve; otherwise such a signature is an error.
+func recoverPublicKey(hash []byte, r, s *big.Int, v byte, onCurve bool) (*big.Int, *big.Int, error) {
 	// 1. Compute R point from r and the recovery id
 	rx, odd, err := secp256k1RecoveryX(r, v)
 	if err != nil {
 		return nil, nil, err
 	}
-	compressed := make([]byte, 33)
-	compressed[0] = 0x02
-	if odd {
-		compressed[0] = 0x03
+	var ry *big.Int
+	if onCurve {
+		ry = decompressOnCurve(rx, odd)
+	} else {
+		var ok bool
+		ry, ok = secp256k1DecompressY(rx, odd)
+		if !ok {
+			return nil, nil, errors.New("failed to decompress R: x is not on the curve")
+		}
 	}
-	rx.FillBytes(compressed[1:])
-
-	// Decompress to get R = (rx, ry)
-	rxDec, ryDec, err := decompress(compressed)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to decompress R: %w", err)
-	}
-
-	R := newAffinePoint(rxDec, ryDec)
+	R := newAffinePoint(rx, ry)
 
 	// 2. Compute r_inv = r^(-1) mod N using Fermat's little theorem with uint256_mul syscall
 	rInv := uint256ModInverse(r, zirenSecp256k1N)
@@ -387,6 +400,18 @@ func recoverPublicKey(hash []byte, r, s *big.Int, v byte) (*big.Int, *big.Int, e
 
 // Ecrecover returns the uncompressed public key that created the given signature.
 func Ecrecover(hash, sig []byte) ([]byte, error) {
+	return ecrecover(hash, sig, false)
+}
+
+// EcrecoverTransaction is Ecrecover for the signature of a transaction in the
+// block being proved. A block holding a transaction whose signature has no
+// point R is invalid, so R is decompressed by the DECOMPRESS precompile, which
+// aborts the execution for such a signature instead of returning an error.
+func EcrecoverTransaction(hash, sig []byte) ([]byte, error) {
+	return ecrecover(hash, sig, true)
+}
+
+func ecrecover(hash, sig []byte, onCurve bool) ([]byte, error) {
 	if len(sig) != SignatureLength {
 		return nil, errors.New("invalid signature length")
 	}
@@ -405,7 +430,7 @@ func Ecrecover(hash, sig []byte) ([]byte, error) {
 		return nil, errors.New("invalid signature: r or s >= N")
 	}
 
-	pubX, pubY, err := recoverPublicKey(hash, r, s, v)
+	pubX, pubY, err := recoverPublicKey(hash, r, s, v, onCurve)
 	if err != nil {
 		return nil, err
 	}
