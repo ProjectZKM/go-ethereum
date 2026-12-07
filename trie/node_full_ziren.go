@@ -65,18 +65,23 @@ func decodeNodeElems(hash, elems []byte) (node, error) {
 // decodeFull is the decodeFull of node_full.go with the hash children boxed
 // into one array per node. Converting each hash child to the node interface
 // allocates a slice header on its own, up to 16 per node and the largest
-// source of allocations in a stateless block on 32-bit MIPS. A child that is
-// not a 32-byte hash goes through decodeRef as before.
+// source of allocations in a stateless block on 32-bit MIPS. A 32-byte hash
+// and an empty child are read from their one-byte RLP headers, 0xa0 and 0x80,
+// without rlp.Split; any other child goes through decodeRef as before.
 func decodeFull(hash, elems []byte) (*fullNode, error) {
 	n := &fullNode{flags: nodeFlag{hash: hash}}
 	var refs *[16]hashNode
 	for i := 0; i < 16; i++ {
-		if kind, val, rest, err := rlp.Split(elems); err == nil && kind == rlp.String && len(val) == hashLen {
+		if len(elems) > hashLen && elems[0] == 0x80+byte(hashLen) {
 			if refs == nil {
 				refs = new([16]hashNode)
 			}
-			refs[i] = hashNode(val)
-			n.Children[i], elems = boxHashNode(&refs[i]), rest
+			refs[i] = hashNode(elems[1 : 1+hashLen])
+			n.Children[i], elems = boxHashNode(&refs[i]), elems[1+hashLen:]
+			continue
+		}
+		if len(elems) > 0 && elems[0] == 0x80 {
+			elems = elems[1:]
 			continue
 		}
 		cld, rest, err := decodeRef(elems)
