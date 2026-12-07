@@ -26,7 +26,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/stateless"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
-	"github.com/ethereum/go-ethereum/rlp"
 )
 
 // Payload represents the input data for stateless execution containing
@@ -43,8 +42,8 @@ func init() {
 
 func main() {
 	input := getInput()
-	var payload Payload
-	if err := rlp.DecodeBytes(input, &payload); err != nil {
+	payload, err := decodePayload(input)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to decode payload: %v\n", err)
 		os.Exit(14)
 	}
