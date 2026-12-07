@@ -18,6 +18,13 @@
 
 package crypto
 
+import "math/big"
+
+// PrepareSignatureInverses lets a zkVM guest invert the signature values of
+// a block's transactions in one batch before their senders are recovered;
+// elsewhere it does nothing.
+func PrepareSignatureInverses(rs []*big.Int) {}
+
 // EcrecoverTransaction is Ecrecover for the signature of a transaction in a
 // block; a zkVM guest recovers such signatures on a cheaper path.
 func EcrecoverTransaction(hash, sig []byte) ([]byte, error) {

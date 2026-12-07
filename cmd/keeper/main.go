@@ -19,6 +19,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"math/big"
 	"os"
 	"runtime/debug"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/stateless"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/crypto"
 )
 
 // Payload represents the input data for stateless execution containing
@@ -71,6 +73,11 @@ func main() {
 	// already use secp256k1 syscall + Shamir + uint256_mul optimizations.
 	txs := payload.Block.Transactions()
 	signer := types.MakeSigner(chainConfig, payload.Block.Number(), payload.Block.Time())
+	rs := make([]*big.Int, len(txs))
+	for i, tx := range txs {
+		_, rs[i], _ = tx.RawSignatureValues()
+	}
+	crypto.PrepareSignatureInverses(rs)
 	for _, tx := range txs {
 		types.Sender(signer, tx)
 	}

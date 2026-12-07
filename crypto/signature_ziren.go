@@ -121,6 +121,54 @@ func u256ModInverse(a *u256, n *u256) u256 {
 	return result
 }
 
+// signatureInverses maps a signature value r to r^-1 mod N for the values
+// given to PrepareSignatureInverses.
+var signatureInverses map[u256]u256
+
+// PrepareSignatureInverses inverts the signature values rs modulo the group
+// order in one batch, with one Fermat inversion and three multiplications
+// per value instead of one inversion per value, for the public key
+// recoveries that follow. Values outside [1, N-1] are skipped.
+func PrepareSignatureInverses(rs []*big.Int) {
+	vals := make([]u256, 0, len(rs))
+	for _, r := range rs {
+		if r != nil && r.Sign() > 0 && r.Cmp(zirenSecp256k1N) < 0 {
+			vals = append(vals, u256(bigToLE8(r)))
+		}
+	}
+	if len(vals) == 0 {
+		return
+	}
+	n := u256(bigToLE8(zirenSecp256k1N))
+	var ymod [16]uint32
+	*(*u256)(ymod[8:16]) = n
+	prefix := make([]u256, len(vals))
+	acc := u256One
+	for i := range vals {
+		prefix[i] = acc
+		*(*u256)(ymod[0:8]) = vals[i]
+		u256ModMul(&acc, &ymod)
+	}
+	inv := u256ModInverse(&acc, &n)
+	signatureInverses = make(map[u256]u256, len(vals))
+	for i := len(vals) - 1; i >= 0; i-- {
+		x := inv
+		*(*u256)(ymod[0:8]) = prefix[i]
+		u256ModMul(&x, &ymod)
+		signatureInverses[vals[i]] = x
+		*(*u256)(ymod[0:8]) = vals[i]
+		u256ModMul(&inv, &ymod)
+	}
+}
+
+// signatureInverse returns r^-1 mod N.
+func signatureInverse(r *big.Int) *big.Int {
+	if inv, ok := signatureInverses[u256(bigToLE8(r))]; ok {
+		return le8ToBig([8]uint32(inv))
+	}
+	return uint256ModInverse(r, zirenSecp256k1N)
+}
+
 // uint256ModMul computes (a * b) % modulus using the zkVM precompile.
 // Convenience wrapper that converts big.Int ↔ u256. a is reduced first when it
 // is not below the modulus, so the product meets the precompile's bound for any b.
@@ -374,7 +422,7 @@ func recoverPublicKey(hash []byte, r, s *big.Int, v byte, onCurve bool) (*big.In
 	R := newAffinePoint(rx, ry)
 
 	// 2. Compute r_inv = r^(-1) mod N using Fermat's little theorem with uint256_mul syscall
-	rInv := uint256ModInverse(r, zirenSecp256k1N)
+	rInv := signatureInverse(r)
 	if rInv.Sign() == 0 {
 		return nil, nil, errors.New("r has no modular inverse")
 	}
